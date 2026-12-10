@@ -91,10 +91,13 @@ pub fn show(ui: &mut Ui, logo: Option<&egui::TextureHandle>, middle: Middle) -> 
             if let Some(search) = middle.search {
                 let field = ui.add(
                     egui::TextEdit::singleline(search)
-                        .hint_text(format!("{}  Search clients", icon::MAGNIFYING_GLASS))
-                        .desired_width(240.0)
+                        .id(crate::app::search_field_id())
+                        .hint_text(format!("{}  Search everything   Ctrl+K", icon::MAGNIFYING_GLASS))
+                        .desired_width(300.0)
                         .margin(egui::Margin::symmetric(10, 5)),
                 );
+                // For the results popup (app/search.rs), which opens under it.
+                ui.ctx().data_mut(|d| d.insert_temp(crate::app::search_rect_id(), field.rect));
                 if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !search.trim().is_empty() {
                     event = Some(Event::Search);
                 }

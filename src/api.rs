@@ -6,7 +6,7 @@ use std::fmt;
 use std::time::Duration;
 
 use reqwest::blocking::{Client as Http, RequestBuilder};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -280,6 +280,8 @@ pub struct Page<T> {
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct Named {
+    #[serde(default)]
+    pub id: String,
     pub name: String,
 }
 
@@ -311,7 +313,36 @@ pub struct Client {
     #[serde(default)]
     pub currency: String,
     pub discord: Option<Discord>,
+    #[serde(default)]
+    pub address: Option<Address>,
+    /// Staff's note about the client (pinned on their admin page).
+    #[serde(default)]
+    pub pinned_note: Option<String>,
     pub created_at: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
+pub struct Address {
+    #[serde(default)]
+    pub address1: String,
+    #[serde(default)]
+    pub address2: String,
+    #[serde(default)]
+    pub city: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub postcode: String,
+}
+
+impl Address {
+    pub fn is_empty(&self) -> bool {
+        self.address1.is_empty() && self.city.is_empty() && self.postcode.is_empty()
+    }
+
+    pub fn one_line(&self) -> String {
+        [&self.address1, &self.address2, &self.city, &self.state, &self.postcode].into_iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(", ")
+    }
 }
 
 impl Client {
@@ -488,8 +519,12 @@ pub struct TicketService {
 }
 
 #[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct Attachment {
+    pub id: String,
     pub filename: String,
+    #[serde(default)]
+    pub size: u64,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -595,6 +630,35 @@ mod live {
             let o: Page<Order> = api.get("/orders", q).unwrap();
             println!("orders {:?}: {}", q, o.data.len());
         }
+        // The desktop app endpoints.
+        let found: SearchResults = api.get("/search", &[("q", "example")]).unwrap();
+        println!("search: {} clients, {} services, {} tickets", found.clients.len(), found.services.len(), found.tickets.len());
+        let staff: Page<StaffMember> = api.get("/staff", &[]).unwrap();
+        println!("{} staff ({})", staff.data.len(), staff.data.iter().map(|s| s.display()).collect::<Vec<_>>().join(", "));
+        let departments: Page<Named> = api.get("/departments", &[]).unwrap();
+        println!("{} departments", departments.data.len());
+        let predefined: Page<Predefined> = api.get("/predefined-replies", &[]).unwrap();
+        println!("{} predefined replies", predefined.data.len());
+        for t in &tickets.data {
+            let notes: Page<TicketNote> = api.get(&format!("/tickets/{}/notes", t.id), &[]).unwrap();
+            let assignable: Page<Named> = api.get(&format!("/tickets/{}/staff", t.id), &[]).unwrap();
+            let presence: Presence = api.post(&format!("/tickets/{}/presence", t.id), serde_json::json!({ "typing": false })).unwrap();
+            let _: Value = api.delete(&format!("/tickets/{}/presence", t.id)).unwrap();
+            println!("  ticket #{}: {} notes, {} can be assigned, {} others viewing", text(&t.number), notes.data.len(), assignable.data.len(), presence.others.len());
+        }
+        for s in &services.data {
+            let usage: Usage = api.get(&format!("/services/{}/usage", s.id), &[]).unwrap();
+            println!("  usage for {}: {} facts, {} charts, error {:?}", s.title(), usage.facts.len(), usage.charts.len(), usage.error);
+        }
+        for i in &invoices.data {
+            let refundable: Page<Refundable> = api.get(&format!("/invoices/{}/refundable", i.id), &[]).unwrap();
+            println!("  invoice #{}: {} refundable payments", text(&i.number), refundable.data.len());
+        }
+        let jobs: Page<Job> = api.get("/remote-hands", &[("limit", "100")]).unwrap();
+        for j in &jobs.data {
+            let one: Job = api.get(&format!("/remote-hands/{}", j.id), &[]).unwrap();
+            println!("  job #{} {} ({} events)", text(&one.number), one.status, one.events.len());
+        }
         let err = api.get::<Me>("/tickets/does-not-exist", &[]).unwrap_err();
         println!("missing ticket error: {err}");
     }
@@ -623,3 +687,268 @@ mod tests {
         assert!(!newer_version("0.1.9", "0.2.0"));
     }
 }
+
+// --- Desktop app endpoints (billing-panel/lib/api/routes-desktop.ts) ------------------------
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct TicketNote {
+    pub body: String,
+    pub author: Option<Person>,
+    pub created_at: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Viewer {
+    pub name: String,
+    pub typing: bool,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Presence {
+    pub others: Vec<Viewer>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Predefined {
+    pub id: String,
+    pub title: String,
+    pub category: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Body {
+    pub body: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Message {
+    pub message: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Url {
+    pub url: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Sent {
+    pub sent: bool,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Reinstalled {
+    pub message: String,
+    pub password: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Refundable {
+    pub id: String,
+    pub gateway: String,
+    pub reference: Option<String>,
+    pub amount: i64,
+    pub refundable: i64,
+    pub created_at: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct OsOption {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct OsGroup {
+    pub group: String,
+    pub options: Vec<OsOption>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct UsageFact {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct UsageSeries {
+    pub label: String,
+    pub values: Vec<f64>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct UsageChart {
+    pub title: String,
+    /// "bitrate", "bytes", "percent" or "number".
+    pub unit: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    pub series: Vec<UsageSeries>,
+}
+
+/// Live usage from the server, or why there isn't any.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Usage {
+    #[serde(default)]
+    pub facts: Vec<UsageFact>,
+    #[serde(default)]
+    pub charts: Vec<UsageChart>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct SearchService {
+    pub id: String,
+    pub name: String,
+    pub label: Option<String>,
+    pub status: String,
+    pub ip: Option<String>,
+    pub client: ClientRef,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct SearchInvoice {
+    pub id: String,
+    pub number: Value,
+    pub status: String,
+    pub total: i64,
+    pub currency: String,
+    pub client: ClientRef,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct SearchOrder {
+    pub id: String,
+    pub number: Value,
+    pub status: String,
+    pub client: ClientRef,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchTicket {
+    pub id: String,
+    pub number: Value,
+    pub subject: String,
+    pub status: String,
+    pub department: String,
+    pub client: Option<ClientRef>,
+    pub guest_email: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct SearchResults {
+    #[serde(default)]
+    pub clients: Vec<ClientRef>,
+    #[serde(default)]
+    pub services: Vec<SearchService>,
+    #[serde(default)]
+    pub invoices: Vec<SearchInvoice>,
+    #[serde(default)]
+    pub orders: Vec<SearchOrder>,
+    #[serde(default)]
+    pub tickets: Vec<SearchTicket>,
+}
+
+impl SearchResults {
+    pub fn is_empty(&self) -> bool {
+        self.clients.is_empty() && self.services.is_empty() && self.invoices.is_empty() && self.orders.is_empty() && self.tickets.is_empty()
+    }
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct StaffMember {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "firstName")]
+    pub first_name: String,
+    #[serde(default, rename = "lastName")]
+    pub last_name: String,
+    /// Departments they're picked for by name (none: they work every department).
+    #[serde(default)]
+    pub departments: Vec<Named>,
+}
+
+impl StaffMember {
+    pub fn display(&self) -> String {
+        if self.name.is_empty() { format!("{} {}", self.first_name, self.last_name) } else { self.name.clone() }
+    }
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct JobService {
+    pub name: String,
+    pub label: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct JobFile {
+    pub filename: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct JobEvent {
+    pub staff: bool,
+    pub internal: bool,
+    pub status: Option<String>,
+    pub message: String,
+    pub author: Option<Person>,
+    #[serde(default)]
+    pub files: Vec<JobFile>,
+    pub created_at: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Job {
+    pub id: String,
+    pub number: Value,
+    pub client: ClientRef,
+    pub service: JobService,
+    pub task: String,
+    pub status: String,
+    #[serde(default)]
+    pub urgent: bool,
+    #[serde(default)]
+    pub details: String,
+    pub preference: Option<String>,
+    #[serde(default)]
+    pub power_off_allowed: bool,
+    #[serde(default)]
+    pub data_loss_accepted: bool,
+    pub data_center: Option<DataCenter>,
+    pub scheduled_start: Option<String>,
+    pub scheduled_end: Option<String>,
+    pub technician: Option<String>,
+    pub assigned_to: Option<Person>,
+    #[serde(default)]
+    pub minutes_used: i64,
+    pub summary: Option<String>,
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub events: Vec<JobEvent>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct JobResult {
+    pub message: String,
+    pub job: Job,
+}
+
+/// The panel's remote hands statuses (billing-panel/lib/remote-hands-meta.ts).
+pub const JOB_STATUSES: [(&str, &str); 8] = [
+    ("AWAITING_PAYMENT", "Awaiting payment"),
+    ("REQUESTED", "Requested"),
+    ("SCHEDULED", "Scheduled"),
+    ("IN_PROGRESS", "In progress"),
+    ("AWAITING_CLIENT", "Waiting for client"),
+    ("COMPLETED", "Completed"),
+    ("FAILED", "Couldn't be completed"),
+    ("CANCELLED", "Cancelled"),
+];

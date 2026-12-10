@@ -18,11 +18,43 @@ pub struct Settings {
     pub notifications: bool,
     /// Closing the window hides it to the tray instead of quitting.
     pub close_to_tray: bool,
+    /// Which notifications: new tickets, client replies, held orders, new remote hands jobs.
+    pub notify_tickets: bool,
+    pub notify_replies: bool,
+    pub notify_orders: bool,
+    pub notify_jobs: bool,
+    /// Only tickets in departments you're picked for (none picked: every department).
+    pub only_my_departments: bool,
+    /// Only tickets with high priority.
+    pub only_high_priority: bool,
+    /// No notifications between these hours (local time, 0-23), when on.
+    pub quiet_hours: bool,
+    pub quiet_from: u8,
+    pub quiet_to: u8,
+    /// "urgent" (high-priority tickets and held orders), "all" or "off".
+    pub sound: String,
+    /// The waiting count on the taskbar icon.
+    pub taskbar_badge: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { panel_url: String::new(), notifications: true, close_to_tray: true }
+        Self {
+            panel_url: String::new(),
+            notifications: true,
+            close_to_tray: true,
+            notify_tickets: true,
+            notify_replies: true,
+            notify_orders: true,
+            notify_jobs: true,
+            only_my_departments: false,
+            only_high_priority: false,
+            quiet_hours: false,
+            quiet_from: 22,
+            quiet_to: 7,
+            sound: "urgent".into(),
+            taskbar_badge: true,
+        }
     }
 }
 

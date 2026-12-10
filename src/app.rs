@@ -17,6 +17,15 @@ use crate::theme::{self, Cell, Columns, Tone, icon, pal};
 use crate::titlebar;
 use crate::update;
 
+mod bulk;
+mod extras;
+
+pub use search::{field_id as search_field_id, rect_id as search_rect_id};
+mod jobs;
+mod prefs;
+mod search;
+mod tools;
+
 /// How often open lists and the sidebar counts refresh on their own.
 const REFRESH: Duration = Duration::from_secs(45);
 const SIDEBAR: f32 = titlebar::BRAND_WIDTH;
@@ -52,7 +61,39 @@ enum Msg {
     TicketSaved(R<Ticket>),
     Orders(u64, R<Page<Order>>, bool),
     OrderDone(R<Order>),
-    Badges { tickets: Option<String>, orders: Option<String> },
+    Badges { tickets: Option<String>, orders: Option<String>, jobs: Option<String>, waiting: usize },
+    // Remote hands.
+    Jobs(u64, R<(Vec<api::Job>, Option<String>)>, bool),
+    Job(R<api::Job>),
+    JobDone(R<api::JobResult>),
+    JobPosted(String, R<serde_json::Value>),
+    Staff(R<Page<api::StaffMember>>),
+    // Tickets.
+    Notes(String, R<Page<api::TicketNote>>),
+    NoteAdded(R<api::TicketNote>),
+    Presence(String, R<api::Presence>),
+    Predefined(R<Page<api::Predefined>>),
+    PredefinedBody(R<api::Body>),
+    TicketStaff(String, R<Page<api::Named>>),
+    Departments(R<Page<api::Named>>),
+    TicketContext(String, R<extras::Context>),
+    Downloaded(Result<std::path::PathBuf, String>),
+    // Services.
+    Usage(String, R<api::Usage>),
+    OpenUrl(R<api::Url>),
+    OsList(R<Page<api::OsGroup>>),
+    Reinstalled(R<api::Reinstalled>),
+    Rdns(R<api::Message>),
+    // Billing.
+    Refundable(R<Page<api::Refundable>>),
+    Reminded(R<api::Sent>),
+    // Search and opening things found or clicked.
+    Search(u64, R<api::SearchResults>),
+    OpenClient(R<Client>),
+    OpenService(R<Service>),
+    OpenInvoice(R<Invoice>),
+    OpenOrder(R<Order>),
+    Bulk(String),
 }
 
 /// Tickets, the cursor for more, and whether "needs a reply" (two lists merged) was cut short.
@@ -82,15 +123,17 @@ enum Tab {
     Invoices,
     Tickets,
     Orders,
+    Jobs,
 }
 
 impl Tab {
-    const ALL: [(Tab, &'static str, &'static str, &'static str); 5] = [
+    const ALL: [(Tab, &'static str, &'static str, &'static str); 6] = [
         (Tab::Clients, "Clients", icon::USERS, "clients:read"),
         (Tab::Services, "Services", icon::HARD_DRIVES, "services:read"),
         (Tab::Invoices, "Invoices", icon::RECEIPT, "invoices:read"),
         (Tab::Tickets, "Tickets", icon::CHAT_CIRCLE_TEXT, "tickets:read"),
         (Tab::Orders, "Orders", icon::SHOPPING_CART, "orders:read"),
+        (Tab::Jobs, "Remote hands", icon::WRENCH, "remotehands:read"),
     ];
 
     fn name(self) -> &'static str {
@@ -113,6 +156,8 @@ enum Action {
     Unsuspend(String),
     Power { id: String, action: &'static str },
     CancelInvoice(String),
+    Bulk(bulk::Op, Vec<String>),
+    Terminate(String),
 }
 
 #[derive(Clone)]
@@ -144,6 +189,24 @@ enum ModalKind {
     EditService { service: Service, label: String, status: String, cycle: String, price: String, due: String },
     EditInvoice { id: String, number: String, due: String, notes: String },
     AddLine { invoice_id: String, number: String, description: String, amount: String, taxable: bool },
+    // Clients.
+    Credit { client_id: String, name: String, amount: String, description: String },
+    Address { client_id: String, name: String, address: api::Address, country: String },
+    // Services.
+    Terminate { id: String, name: String, typed: String },
+    Reinstall { id: String, name: String, os: Option<Vec<api::OsGroup>>, os_id: String, hostname: String, typed: String },
+    Rdns { id: String, ips: Vec<String>, ip: String, ptr: String },
+    /// Shown once: a new root password.
+    Secret { title: String, body: String, secret: String },
+    // Invoices.
+    Refund { invoice_id: String, number: String, currency: String, payments: Option<Vec<api::Refundable>>, payment_id: String, amount: String, method: &'static str, reason: String },
+    BulkDue { op: bulk::Op, ids: Vec<String>, date: String },
+    // Remote hands.
+    JobAction { id: String, to: &'static str, label: &'static str, message: String, refund: bool },
+    JobSchedule { id: String, start: String, end: String, note: String },
+    JobAssign { id: String, assigned: Option<String>, technician: String },
+    JobTime { id: String, minutes: String },
+    JobUpdate { id: String, message: String, internal: bool },
 }
 
 const SERVICE_STATUSES: [(&str, &str); 5] = [("PENDING", "Pending"), ("ACTIVE", "Active"), ("SUSPENDED", "Suspended"), ("TERMINATED", "Terminated"), ("CANCELLED", "Cancelled")];
@@ -198,11 +261,14 @@ pub struct App {
     session: Option<Session>,
     watcher: desktop::Watcher,
     tray: Option<desktop::Tray>,
+    /// What the taskbar badge and tray tooltip show now (count, badge on).
+    shown_waiting: Option<(usize, bool)>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
+        desktop::set_context(&cc.egui_ctx);
         // The window's handle, for showing and hiding it from the tray.
         #[cfg(windows)]
         if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(cc) {
@@ -218,7 +284,7 @@ impl App {
             jobs,
             logo: theme::load_logo(&cc.egui_ctx),
             url_input: settings.panel_url.clone(),
-            watcher: desktop::Watcher::start(settings.notifications),
+            watcher: desktop::Watcher::start(settings.notifications, desktop::Rules::from(&settings, &[])),
             tray: desktop::tray(),
             settings,
             key_input: String::new(),
@@ -227,6 +293,7 @@ impl App {
             waiting: None,
             login_error: None,
             session: None,
+            shown_waiting: None,
         };
         // Sign straight back in with the saved key.
         if !app.settings.panel_url.is_empty() {
@@ -332,11 +399,13 @@ impl App {
                         store::save_settings(&self.settings);
                         self.key_input.clear();
                         if let Ok(mut w) = self.watcher.watched.lock() {
-                            *w = Some(desktop::Watched { api: api.clone(), tickets: me.can("tickets:read"), orders: me.can("orders:read") });
+                            *w = Some(desktop::Watched { api: api.clone(), tickets: me.can("tickets:read"), orders: me.can("orders:read"), jobs: me.can("remotehands:read") });
                         }
                         let mut session = Session::new(api, me, self.jobs.clone());
                         session.refresh();
                         session.check_for_update();
+                        // Staff for assigning, and the departments that count as yours.
+                        session.load_staff();
                         self.session = Some(session);
                     }
                     Err(e) if e.signed_out() => {
@@ -456,6 +525,13 @@ impl eframe::App for App {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle(&ctx, msg);
         }
+        // A clicked notification: open what it was about.
+        if let Some(target) = desktop::take_clicked() {
+            if let Some(s) = &mut self.session {
+                s.open_target(target);
+            }
+        }
+        self.show_waiting();
         // Alt+F4 and the taskbar's Close: like the close button.
         let mut close = ctx.input(|i| i.viewport().close_requested());
         match &mut self.session {
@@ -477,6 +553,35 @@ impl eframe::App for App {
             }
         }
         titlebar::resize_edges(&ctx, screen);
+    }
+}
+
+impl App {
+    /// The waiting count on the taskbar icon and in the tray's tooltip, when it changes.
+    fn show_waiting(&mut self) {
+        let (count, summary) = match &self.session {
+            Some(s) => {
+                let mut parts = Vec::new();
+                for (n, one, many) in [(&s.badges.0, "ticket", "tickets"), (&s.badges.1, "order", "orders"), (&s.badges.2, "job", "jobs")] {
+                    if let Some(n) = n.as_ref().filter(|n| n.as_str() != "0") {
+                        parts.push(format!("{n} {}", if n == "1" { one } else { many }));
+                    }
+                }
+                (s.waiting, if parts.is_empty() { String::new() } else { format!("{} waiting", parts.join(", ")) })
+            }
+            None => (0, String::new()),
+        };
+        let now = (count, self.settings.taskbar_badge);
+        if self.shown_waiting == Some(now) {
+            return;
+        }
+        self.shown_waiting = Some(now);
+        if let Some(icon) = desktop::badge_icon(if self.settings.taskbar_badge { count } else { 0 }) {
+            desktop::set_taskbar_icon(&icon);
+        }
+        if let Some(tray) = &self.tray {
+            tray.set_waiting(&summary);
+        }
     }
 }
 
@@ -512,8 +617,21 @@ struct Session {
     online: Option<bool>,
     error: Option<String>,
     notice: Option<String>,
-    badges: (Option<String>, Option<String>),
+    badges: (Option<String>, Option<String>, Option<String>),
+    /// Tickets and orders waiting, for the taskbar badge and tray tooltip.
+    waiting: usize,
     modal: Option<Modal>,
+    /// Active staff (for assigning), and the departments the signed-in staff member is
+    /// picked for (none: every department).
+    staff: Option<Vec<api::StaffMember>>,
+    my_departments: Vec<String>,
+    /// The notification rules need handing to the watcher again (e.g. departments came in).
+    rules_dirty: bool,
+    x: extras::State,
+    jb: jobs::State,
+    tl: tools::State,
+    sr: search::State,
+    bk: bulk::State,
 
     search: String,
     clients_gen: u64,
@@ -552,7 +670,7 @@ struct Session {
 
 impl Session {
     fn new(api: Api, me: Me, jobs: Jobs) -> Self {
-        let tab = [Tab::Tickets, Tab::Clients, Tab::Services, Tab::Invoices, Tab::Orders]
+        let tab = [Tab::Tickets, Tab::Clients, Tab::Services, Tab::Invoices, Tab::Orders, Tab::Jobs]
             .into_iter()
             .find(|t| Tab::ALL.iter().any(|(x, _, _, scope)| x == t && me.can(scope)))
             .unwrap_or(Tab::Clients);
@@ -578,8 +696,17 @@ impl Session {
             online: None,
             error: None,
             notice: None,
-            badges: (None, None),
+            badges: (None, None, None),
+            waiting: 0,
             modal: None,
+            staff: None,
+            my_departments: Vec::new(),
+            rules_dirty: true,
+            x: Default::default(),
+            jb: Default::default(),
+            tl: Default::default(),
+            sr: Default::default(),
+            bk: Default::default(),
             search: String::new(),
             clients_gen: 0,
             clients: None,
@@ -635,6 +762,12 @@ impl Session {
                 }
             }
             Tab::Orders => self.load_orders(),
+            Tab::Jobs => {
+                self.load_jobs();
+                if let Some(j) = &self.jb.job {
+                    self.open_job(j.id.clone());
+                }
+            }
         }
         self.load_badges();
     }
@@ -755,24 +888,17 @@ impl Session {
 
     fn load_badges(&mut self) {
         let api = self.api.clone();
-        let (tickets, orders) = (self.can("tickets:read"), self.can("orders:read"));
+        let (tickets, orders, jobs) = (self.can("tickets:read"), self.can("orders:read"), self.can("remotehands:read"));
         self.jobs.run(move || {
             let count = |n: usize| if n >= 100 { "99+".to_string() } else { n.to_string() };
-            Msg::Badges {
-                tickets: tickets.then(|| Self::needs_reply(&api).ok()).flatten().map(|t| count(t.0.len())),
-                orders: orders.then(|| api.get::<Page<Order>>("/orders", &[("held", "true"), ("limit", "100")]).ok()).flatten().map(|p| count(p.data.len())),
-            }
+            let t = tickets.then(|| Self::needs_reply(&api).ok()).flatten().map(|t| t.0.len());
+            let o = orders.then(|| api.get::<Page<Order>>("/orders", &[("held", "true"), ("limit", "100")]).ok()).flatten().map(|p| p.data.len());
+            let j = jobs.then(|| api.get::<Page<api::Job>>("/remote-hands", &[("status", "REQUESTED"), ("limit", "100")]).ok()).flatten().map(|p| p.data.len());
+            Msg::Badges { tickets: t.map(count), orders: o.map(count), jobs: j.map(count), waiting: t.unwrap_or(0) + o.unwrap_or(0) + j.unwrap_or(0) }
         });
     }
 
     // --- Actions ------------------------------------------------------------------------
-
-    /// Posted as the key's owner: the panel works out who from the key.
-    fn send_reply(&mut self, ticket_id: String) {
-        self.saving_ticket = true;
-        let (api, body) = (self.api.clone(), json!({ "message": self.reply.trim(), "status": self.reply_status }));
-        self.jobs.run(move || Msg::TicketSaved(api.post(&format!("/tickets/{ticket_id}/replies"), body)));
-    }
 
     fn patch_ticket(&mut self, ticket_id: String, body: serde_json::Value) {
         self.saving_ticket = true;
@@ -798,6 +924,11 @@ impl Session {
             }
             Action::CancelInvoice(id) => {
                 self.jobs.run(move || Msg::InvoiceSaved(api.post(&format!("/invoices/{id}/cancel"), json!({})), "Invoice cancelled"));
+            }
+            Action::Bulk(op, ids) => self.run_bulk(op, ids, String::new()),
+            Action::Terminate(id) => {
+                self.service_busy = true;
+                self.jobs.run(move || Msg::ServiceSaved(api.post(&format!("/services/{id}/terminate"), json!({ "confirm": true })), Some("terminated")));
             }
         }
     }
@@ -995,16 +1126,25 @@ impl Session {
             Msg::Ticket(r) => {
                 self.ticket_loading = false;
                 match r {
-                    Ok(t) => self.ticket = Some(t),
+                    Ok(t) => {
+                        self.load_ticket_extras(&t);
+                        self.ticket = Some(t);
+                    }
                     Err(e) => self.fail(e),
                 }
             }
             Msg::TicketSaved(r) => {
                 self.saving_ticket = false;
+                let replied = std::mem::take(&mut self.x.sent_reply);
                 match r {
                     Ok(t) => {
-                        self.reply.clear();
-                        self.done(format!("Ticket #{} saved", text(&t.number)));
+                        // Only a sent reply empties the composer; a status or assignee
+                        // change leaves a draft alone.
+                        if replied {
+                            self.reply.clear();
+                            self.x.files.clear();
+                        }
+                        self.done(if replied { format!("Reply sent on #{}", text(&t.number)) } else { format!("Ticket #{} saved", text(&t.number)) });
                         self.ticket = Some(t);
                         self.load_tickets();
                         self.load_badges();
@@ -1049,9 +1189,13 @@ impl Session {
                     Err(e) => self.fail(e),
                 }
             }
-            Msg::Badges { tickets, orders } => self.badges = (tickets, orders),
-            // An answer for a search, filter or selection that has since changed.
-            _ => {}
+            Msg::Badges { tickets, orders, jobs, waiting } => {
+                self.badges = (tickets, orders, jobs);
+                self.waiting = waiting;
+            }
+            // The new features' answers, and answers for a search, filter or selection that
+            // has since changed (handle_more drops those).
+            other => self.handle_more(other),
         }
     }
 
@@ -1073,10 +1217,31 @@ impl Session {
             self.check_for_update();
         }
 
+        let ctx = ui.ctx().clone();
+        // Keyboard shortcuts (not while typing in a form, apart from Escape).
+        match search::shortcuts(&ctx) {
+            Some(search::Shortcut::Search) => ctx.memory_mut(|m| m.request_focus(search::field_id())),
+            Some(search::Shortcut::Escape) => self.escape(),
+            Some(search::Shortcut::Refresh) => self.refresh(),
+            Some(search::Shortcut::Tab(n)) if self.modal.is_none() => {
+                if let Some((tab, ..)) = Tab::ALL.iter().filter(|(_, _, _, scope)| self.can(scope)).nth(n) {
+                    self.leave_ticket();
+                    self.switch(*tab);
+                }
+            }
+            _ => {}
+        }
+        if self.rules_dirty {
+            self.rules_dirty = false;
+            self.apply_rules(settings, watcher);
+        }
+
         let mut outcome = Outcome::Stay;
-        let search = self.can("clients:read").then_some(&mut self.search);
+        let search = (self.can("clients:read") || self.can("services:read") || self.can("tickets:read")).then_some(&mut self.search);
         match titlebar::show(ui, logo, titlebar::Middle { page: self.tab.name(), search, online: self.online }) {
             Some(titlebar::Event::Search) => {
+                self.sr.open = false;
+                self.leave_ticket();
                 self.tab = Tab::Clients;
                 self.client = None;
                 self.load_clients();
@@ -1084,8 +1249,9 @@ impl Session {
             Some(titlebar::Event::Close) => outcome = Outcome::Close,
             None => {}
         }
+        self.search_tick(&ctx);
 
-        if self.sidebar(ui, settings, watcher) {
+        if self.sidebar(ui) {
             outcome = Outcome::SignOut;
         }
         self.update_banner(ui);
@@ -1097,8 +1263,11 @@ impl Session {
             Tab::Invoices => self.invoices_ui(ui),
             Tab::Tickets => self.tickets_ui(ui),
             Tab::Orders => self.orders_ui(ui),
+            Tab::Jobs => self.jobs_ui(ui),
         }
         self.modal_ui(ui);
+        self.prefs_ui(ui, settings, watcher);
+        self.search_popup(&ctx);
         outcome
     }
 
@@ -1139,7 +1308,7 @@ impl Session {
         });
     }
 
-    fn sidebar(&mut self, ui: &mut egui::Ui, settings: &mut Settings, watcher: &desktop::Watcher) -> bool {
+    fn sidebar(&mut self, ui: &mut egui::Ui) -> bool {
         let p = pal(ui);
         let mut sign_out = false;
         egui::Panel::left("nav").exact_size(SIDEBAR).resizable(false).frame(Frame::new().fill(p.side).inner_margin(Margin::symmetric(10, 12))).show(ui, |ui| {
@@ -1153,6 +1322,7 @@ impl Session {
                 let badge = match tab {
                     Tab::Tickets => self.badges.0.clone().filter(|n| n != "0").map(|n| (n, Tone::Brand)),
                     Tab::Orders => self.badges.1.clone().filter(|n| n != "0").map(|n| (n, Tone::Warning)),
+                    Tab::Jobs => self.badges.2.clone().filter(|n| n != "0").map(|n| (n, Tone::Brand)),
                     _ => None,
                 };
                 if nav_item(ui, glyph, label, self.tab == tab, badge).clicked() {
@@ -1169,27 +1339,11 @@ impl Session {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let gear = RichText::new(icon::GEAR).color(if self.prefs_open { p.brand_strong } else { p.muted });
-                        if ui.add(egui::Button::new(gear).frame(false)).on_hover_text("App settings").clicked() {
+                        if ui.add(egui::Button::new(gear).frame(false)).on_hover_text("Settings").clicked() {
                             self.prefs_open = !self.prefs_open;
                         }
                     });
                 });
-                if self.prefs_open {
-                    let mut changed = ui.checkbox(&mut settings.notifications, "Notifications").on_hover_text("New tickets, client replies and held orders").changed();
-                    changed |= ui.checkbox(&mut settings.close_to_tray, "Keep running in the tray").on_hover_text("Closing the window hides it; quit from the tray icon").changed();
-                    if changed {
-                        watcher.enabled.store(settings.notifications, Ordering::Relaxed);
-                        store::save_settings(settings);
-                    }
-                    ui.horizontal(|ui| {
-                        theme::small(ui, format!("Version {}", env!("CARGO_PKG_VERSION")));
-                        if ui.small_button("Check for updates").clicked() {
-                            self.notice = None;
-                            self.check_for_update();
-                            self.update_checked_by_hand = true;
-                        }
-                    });
-                }
                 let owner = self.me.owner.as_ref().map(|o| o.name.clone());
                 ui.horizontal(|ui| {
                     theme::avatar(ui, owner.as_deref().unwrap_or("?"), 26.0, true);
@@ -1351,6 +1505,19 @@ impl Session {
             theme::field(ui, "Client since", day(&c.created_at));
             ui.end_row();
         });
+        if let Some(a) = c.address.as_ref().filter(|a| !a.is_empty()) {
+            theme::field(ui, "Address", format!("{}{}", a.one_line(), c.country.as_ref().map(|x| format!(", {x}")).unwrap_or_default()));
+        }
+        if let Some(note) = c.pinned_note.as_ref().filter(|n| !n.trim().is_empty()) {
+            let p = pal(ui);
+            Frame::new().fill(p.warning.gamma_multiply(0.1)).stroke(Stroke::new(1.0, p.warning.gamma_multiply(0.4))).corner_radius(8).inner_margin(Margin::same(8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(format!("{}  Pinned note", icon::PUSH_PIN)).size(11.0).color(p.warning));
+                ui.label(note);
+            });
+        }
+        ui.add_space(4.0);
+        self.client_tools(ui, &c);
 
         if self.can("services:read") {
             theme::section(ui, "Services");
@@ -1423,6 +1590,9 @@ impl Session {
                 self.load_services();
             }
             ui.add_space(10.0);
+            if self.can("services:write") {
+                self.bulk_bar(ui, false);
+            }
             let Some(services) = self.services.clone() else {
                 ui.spinner();
                 return;
@@ -1430,31 +1600,53 @@ impl Session {
             if services.is_empty() {
                 return theme::empty(ui, icon::HARD_DRIVES, "No services here.");
             }
-            let cols = Columns(&[2.4, 1.6, 1.3, 1.2, 1.0, 1.0]);
+            let bulk = self.can("services:write");
+            let cols = if bulk { Columns(&[0.3, 2.4, 1.6, 1.3, 1.2, 1.0, 1.0]) } else { Columns(&[2.4, 1.6, 1.3, 1.2, 1.0, 1.0]) };
+            let labels: &[&str] = if bulk { &["", "Service", "Client", "IP address", "Price", "Next due", "Status"] } else { &["Service", "Client", "IP address", "Price", "Next due", "Status"] };
             let mut picked = None;
             let mut more = false;
+            let all = !services.is_empty() && services.iter().all(|s| self.bk.services.contains(&s.id));
+            let mut toggle_all = false;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                theme::table(ui, &cols, &["Service", "Client", "IP address", "Price", "Next due", "Status"], |ui| {
+                let rows = |ui: &mut egui::Ui| {
                     let n = services.len();
                     for (i, s) in services.iter().enumerate() {
                         let selected = self.service.as_ref().is_some_and(|x| x.id == s.id);
-                        let cells = vec![
+                        let mut cells = if bulk { vec![Cell::Muted(String::new())] } else { Vec::new() };
+                        cells.extend([
                             Cell::Two(s.product.name.clone(), s.label.clone().unwrap_or_default()),
                             Cell::Text(s.client.name.clone()),
                             Cell::Muted(s.ip.clone().unwrap_or_default()),
                             Cell::Text(format!("{} / {}", money(s.recurring_amount, &s.currency), cycle(&s.billing_cycle))),
                             Cell::Muted(day(&s.next_due_date)),
                             Cell::Status(s.status.clone()),
-                        ];
-                        if theme::row(ui, &cols, cells, selected, i + 1 == n).clicked() {
+                        ]);
+                        let row = theme::row(ui, &cols, cells, selected, i + 1 == n);
+                        if bulk && theme::row_check(ui, &row, self.bk.services.contains(&s.id)) {
+                            if !self.bk.services.remove(&s.id) {
+                                self.bk.services.insert(s.id.clone());
+                            }
+                        } else if row.clicked() {
                             picked = Some(s.clone());
                         }
                     }
-                });
+                };
+                if bulk {
+                    toggle_all = theme::table_check(ui, &cols, labels, all, rows);
+                } else {
+                    theme::table(ui, &cols, labels, rows);
+                }
                 if load_more(ui, &self.services_next, self.loading_more) {
                     more = true;
                 }
             });
+            if toggle_all {
+                if all {
+                    self.bk.services.clear();
+                } else {
+                    self.bk.services.extend(services.iter().map(|s| s.id.clone()));
+                }
+            }
             if more {
                 self.loading_more = true;
                 self.load_services_from(self.services_next.clone());
@@ -1574,6 +1766,8 @@ impl Session {
             }
         }
         ui.add_space(10.0);
+        self.service_tools(ui, &s);
+        ui.add_space(10.0);
         ui.hyperlink_to(format!("{}  Open in the panel", icon::ARROW_SQUARE_OUT), self.admin_url(&format!("services/{}", s.id)));
     }
 
@@ -1599,6 +1793,9 @@ impl Session {
                 self.load_invoices();
             }
             ui.add_space(10.0);
+            if self.can("invoices:write") {
+                self.bulk_bar(ui, true);
+            }
             let Some(invoices) = self.invoices.clone() else {
                 ui.spinner();
                 return;
@@ -1606,15 +1803,20 @@ impl Session {
             if invoices.is_empty() {
                 return theme::empty(ui, icon::RECEIPT, "No invoices here.");
             }
-            let cols = Columns(&[0.8, 2.0, 1.0, 1.0, 1.1, 1.1, 1.0]);
+            let bulk = self.can("invoices:write");
+            let cols = if bulk { Columns(&[0.3, 0.8, 2.0, 1.0, 1.0, 1.1, 1.1, 1.0]) } else { Columns(&[0.8, 2.0, 1.0, 1.0, 1.1, 1.1, 1.0]) };
+            let labels: &[&str] = if bulk { &["", "Invoice", "Client", "Issued", "Due", "Total", "Balance", "Status"] } else { &["Invoice", "Client", "Issued", "Due", "Total", "Balance", "Status"] };
             let mut picked = None;
             let mut more = false;
+            let all = invoices.iter().all(|i| self.bk.invoices.contains(&i.id));
+            let mut toggle_all = false;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                theme::table(ui, &cols, &["Invoice", "Client", "Issued", "Due", "Total", "Balance", "Status"], |ui| {
+                let rows = |ui: &mut egui::Ui| {
                     let n = invoices.len();
                     for (i, inv) in invoices.iter().enumerate() {
                         let selected = self.invoice.as_ref().is_some_and(|x| x.id == inv.id);
-                        let cells = vec![
+                        let mut cells = if bulk { vec![Cell::Muted(String::new())] } else { Vec::new() };
+                        cells.extend([
                             Cell::Text(format!("#{}", text(&inv.number))),
                             Cell::Text(inv.client.name.clone()),
                             Cell::Muted(day(&inv.issue_date)),
@@ -1622,16 +1824,33 @@ impl Session {
                             Cell::Text(money(inv.total, &inv.currency)),
                             if inv.balance_due > 0 { Cell::Text(money(inv.balance_due, &inv.currency)) } else { Cell::Muted("—".into()) },
                             Cell::Status(inv.status.clone()),
-                        ];
-                        if theme::row(ui, &cols, cells, selected, i + 1 == n).clicked() {
+                        ]);
+                        let row = theme::row(ui, &cols, cells, selected, i + 1 == n);
+                        if bulk && theme::row_check(ui, &row, self.bk.invoices.contains(&inv.id)) {
+                            if !self.bk.invoices.remove(&inv.id) {
+                                self.bk.invoices.insert(inv.id.clone());
+                            }
+                        } else if row.clicked() {
                             picked = Some(inv.clone());
                         }
                     }
-                });
+                };
+                if bulk {
+                    toggle_all = theme::table_check(ui, &cols, labels, all, rows);
+                } else {
+                    theme::table(ui, &cols, labels, rows);
+                }
                 if load_more(ui, &self.invoices_next, self.loading_more) {
                     more = true;
                 }
             });
+            if toggle_all {
+                if all {
+                    self.bk.invoices.clear();
+                } else {
+                    self.bk.invoices.extend(invoices.iter().map(|i| i.id.clone()));
+                }
+            }
             if more {
                 self.loading_more = true;
                 self.load_invoices_from(self.invoices_next.clone());
@@ -1766,6 +1985,7 @@ impl Session {
                     }
                 });
             }
+            self.invoice_tools(ui, &inv);
         }
         ui.add_space(10.0);
         ui.hyperlink_to(format!("{}  Open in the panel", icon::ARROW_SQUARE_OUT), self.admin_url(&format!("invoices/{}", inv.id)));
@@ -1841,88 +2061,105 @@ impl Session {
     }
 
     fn ticket_ui(&mut self, ui: &mut egui::Ui) {
-        let me = self.me.owner.as_ref().map(|o| o.id.clone());
+        let can_reply = self.me.owner.is_some();
         let Some(t) = self.ticket.clone() else { return };
         let p = pal(ui);
         let can_write = self.can("tickets:write");
-        egui::Panel::right("ticket-side").exact_size(230.0).frame(Frame::new().fill(p.side).inner_margin(Margin::same(18))).show(ui, |ui| {
+        self.presence(false);
+        egui::Panel::right("ticket-side").exact_size(300.0).frame(Frame::new().fill(p.side).inner_margin(Margin::same(18))).show(ui, |ui| {
             let r = ui.max_rect();
             ui.painter().vline(r.left() - 18.0, r.y_range(), Stroke::new(1.0, p.line_soft));
-            ui.spacing_mut().item_spacing.y = 10.0;
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                theme::small(ui, "Status");
-                if can_write {
-                    let mut status = t.status.clone();
-                    egui::ComboBox::from_id_salt("ticket-status").width(ui.available_width()).selected_text(api::status_label(&status)).show_ui(ui, |ui| {
-                        for (id, label) in TICKET_STATUSES {
-                            ui.selectable_value(&mut status, id.to_string(), label);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    theme::small(ui, "Status");
+                    if can_write {
+                        let mut status = t.status.clone();
+                        egui::ComboBox::from_id_salt("ticket-status").width(ui.available_width()).selected_text(api::status_label(&status)).show_ui(ui, |ui| {
+                            for (id, label) in TICKET_STATUSES {
+                                ui.selectable_value(&mut status, id.to_string(), label);
+                            }
+                        });
+                        if status != t.status {
+                            self.patch_ticket(t.id.clone(), json!({ "status": status }));
                         }
-                    });
-                    if status != t.status {
-                        self.patch_ticket(t.id.clone(), json!({ "status": status }));
+                    } else {
+                        theme::status_pill(ui, &t.status);
                     }
+                });
+                if can_write {
+                    self.ticket_controls(ui, &t);
                 } else {
-                    theme::status_pill(ui, &t.status);
+                    theme::field(ui, "Assigned to", t.assigned_to.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "Nobody".into()));
+                    theme::field(ui, "Department", t.department.name.clone());
+                    theme::field(ui, "Priority", theme::status_label(&t.priority));
                 }
-            });
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                theme::small(ui, "Assigned to");
-                ui.label(t.assigned_to.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "Nobody".into()));
-                if let Some(me) = &me {
-                    if can_write && t.assigned_to.as_ref().is_none_or(|p| &p.id != me) && ui.link("Assign to me").clicked() {
-                        self.patch_ticket(t.id.clone(), json!({ "assignedToId": me }));
-                    }
+                if let Some(s) = &t.service {
+                    theme::field(ui, "Service", format!("{} {}", s.name, s.label.clone().unwrap_or_default()));
                 }
+                if t.client.is_none() {
+                    theme::field(ui, "From", t.who());
+                }
+                ui.hyperlink_to(format!("{}  Open in the panel", icon::ARROW_SQUARE_OUT), &t.url);
+                self.client_context(ui);
             });
-            theme::field(ui, "Client", t.who());
-            theme::field(ui, "Department", t.department.name.clone());
-            theme::field(ui, "Priority", theme::status_label(&t.priority));
-            if let Some(s) = &t.service {
-                theme::field(ui, "Service", format!("{} {}", s.name, s.label.clone().unwrap_or_default()));
-            }
-            ui.hyperlink_to(format!("{}  Open in the panel", icon::ARROW_SQUARE_OUT), &t.url);
         });
 
         Self::page(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new(format!("{}  Tickets", icon::ARROW_LEFT)).color(p.muted)).frame(false)).clicked() {
-                    self.ticket = None;
+                if ui.add(egui::Button::new(RichText::new(format!("{}  Tickets", icon::ARROW_LEFT)).color(p.muted)).frame(false)).on_hover_text("Esc").clicked() {
+                    self.leave_ticket();
                 }
                 if self.ticket_loading || self.saving_ticket {
                     ui.spinner();
                 }
             });
-            theme::title(ui, &format!("#{} · {}", text(&t.number), t.subject));
+            if self.ticket.is_none() {
+                return;
+            }
+            ui.horizontal(|ui| {
+                theme::title(ui, &format!("#{} · {}", text(&t.number), t.subject));
+                if t.priority == "HIGH" {
+                    theme::pill(ui, "High priority", Tone::Danger);
+                }
+            });
             ui.add_space(6.0);
+            self.presence_banner(ui);
 
-            let compose = if can_write { 190.0 } else { 0.0 };
+            let compose = if can_write { 230.0 + if self.x.files.is_empty() { 0.0 } else { 34.0 } } else { 0.0 };
+            let notes = self.x.notes.clone().unwrap_or_default();
+            let entries = Self::thread(&t, &notes);
             egui::ScrollArea::vertical().max_height(ui.available_height() - compose).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
                 let width = ui.available_width();
-                for r in &t.replies {
-                    let who = r.author.as_ref().map(|a| a.name.clone()).unwrap_or_else(|| t.who());
-                    let layout = if r.staff { egui::Layout::right_to_left(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Min) };
-                    ui.with_layout(layout, |ui| {
-                        theme::avatar(ui, &who, 30.0, r.staff);
-                        let (fill, stroke, head) = if r.staff {
-                            (p.brand.gamma_multiply(0.14), p.brand.gamma_multiply(0.4), p.brand_strong)
-                        } else {
-                            (p.surface, p.line, p.muted)
-                        };
-                        Frame::new().fill(fill).stroke(Stroke::new(1.0, stroke)).corner_radius(10).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
-                            ui.set_max_width(width * 0.72);
-                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                ui.spacing_mut().item_spacing.y = 4.0;
-                                let label = format!("{}{} · {}", who, if r.staff { " · staff" } else { "" }, when(&r.created_at));
-                                ui.label(RichText::new(label).size(12.0).color(head));
-                                ui.label(&r.message);
-                                for a in &r.attachments {
-                                    theme::small(ui, format!("{}  {} (download it in the panel)", icon::ARROW_SQUARE_OUT, a.filename));
-                                }
+                for entry in entries {
+                    match entry {
+                        extras::Entry::Note(n) => Self::note_bubble(ui, &n, width),
+                        extras::Entry::Reply(r) => {
+                            let who = r.author.as_ref().map(|a| a.name.clone()).unwrap_or_else(|| t.who());
+                            let layout = if r.staff { egui::Layout::right_to_left(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Min) };
+                            ui.with_layout(layout, |ui| {
+                                theme::avatar(ui, &who, 30.0, r.staff);
+                                let (fill, stroke, head) = if r.staff {
+                                    (p.brand.gamma_multiply(0.14), p.brand.gamma_multiply(0.4), p.brand_strong)
+                                } else {
+                                    (p.surface, p.line, p.muted)
+                                };
+                                Frame::new().fill(fill).stroke(Stroke::new(1.0, stroke)).corner_radius(10).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+                                    ui.set_max_width(width * 0.72);
+                                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        let label = format!("{}{} · {}", who, if r.staff { " · staff" } else { "" }, when(&r.created_at));
+                                        ui.label(RichText::new(label).size(12.0).color(head));
+                                        ui.label(&r.message);
+                                        if !r.attachments.is_empty() {
+                                            self.attachment_links(ui, &r.attachments);
+                                        }
+                                    });
+                                });
                             });
-                        });
-                    });
+                        }
+                    }
                     ui.add_space(4.0);
                 }
             });
@@ -1931,32 +2168,7 @@ impl Session {
                 return;
             }
             ui.add_space(8.0);
-            theme::card(ui, |ui| {
-                ui.add(egui::TextEdit::multiline(&mut self.reply).hint_text("Write a reply…").desired_rows(4).desired_width(f32::INFINITY).frame(Frame::NONE));
-                ui.separator();
-                ui.horizontal(|ui| {
-                    theme::small(ui, "Then set status to");
-                    egui::ComboBox::from_id_salt("reply-status").selected_text(api::status_label(self.reply_status)).show_ui(ui, |ui| {
-                        for (id, label) in TICKET_STATUSES {
-                            ui.selectable_value(&mut self.reply_status, id, label);
-                        }
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match &me {
-                        // A panel from before replies were made as the key's owner.
-                        None => drop(theme::small(ui, "Update the panel to reply from the app")),
-                        Some(_) if self.saving_ticket => drop(ui.spinner()),
-                        Some(_) => {
-                            if theme::primary(ui, format!("{}  Send reply", icon::PAPER_PLANE_RIGHT)).clicked() {
-                                if self.reply.trim().is_empty() {
-                                    self.error = Some("Write a reply first.".into());
-                                } else {
-                                    self.send_reply(t.id.clone());
-                                }
-                            }
-                        }
-                    });
-                });
-            });
+            self.composer(ui, &t.id, can_reply);
         });
     }
 
@@ -2265,6 +2477,18 @@ impl Session {
                         });
                         ui.checkbox(&mut form.send_email, "Email the invoice to the client");
                     }
+                    ModalKind::BulkDue { op, ids, date } => {
+                        let what = if *op == bulk::Op::InvoiceDue { "due date" } else { "next due date" };
+                        ui.label(theme::bold(format!("New {what} for {} {}", ids.len(), if *op == bulk::Op::InvoiceDue { "invoices" } else { "services" })).size(17.0));
+                        theme::small(ui, "Date");
+                        ui.add(egui::TextEdit::singleline(date).hint_text("YYYY-MM-DD").desired_width(160.0));
+                    }
+                    other => {
+                        // The newer forms live with their features (jobs.rs, tools.rs).
+                        if !self.job_form(ui, other) {
+                            self.tool_form(ui, other);
+                        }
+                    }
                 }
 
                 if let Some(e) = &modal.error {
@@ -2284,6 +2508,13 @@ impl Session {
                             ModalKind::NewInvoice(_) => ("Create invoice", false),
                             ModalKind::AddLine { .. } => ("Add line", false),
                             ModalKind::EditClient { .. } | ModalKind::EditService { .. } | ModalKind::EditInvoice { .. } => ("Save changes", false),
+                            ModalKind::BulkDue { .. } => ("Change dates", false),
+                            ModalKind::JobAction { label, to, .. } => (*label, matches!(*to, "cancel" | "fail")),
+                            ModalKind::JobSchedule { .. } => ("Schedule", false),
+                            ModalKind::JobAssign { .. } => ("Assign", false),
+                            ModalKind::JobTime { .. } => ("Log time", false),
+                            ModalKind::JobUpdate { .. } => ("Post update", false),
+                            other => Self::tool_button(other).unwrap_or(("Save", false)),
                         };
                         let go = if red { theme::danger(ui, label) } else { theme::primary(ui, label) };
                         if go.clicked() {
@@ -2443,6 +2674,14 @@ impl Session {
                 self.jobs.run(move || Msg::InvoiceSaved(api.post("/invoices", body), "Invoice created"));
                 Ok(true)
             }
+            ModalKind::BulkDue { op, ids, date } => {
+                if !is_date(date.trim()) {
+                    return Err("Write the date as YYYY-MM-DD.".into());
+                }
+                self.run_bulk(op, ids, date.trim().to_string());
+                Ok(false)
+            }
+            other => self.job_submit(&other).or_else(|| self.tool_submit(&other)).unwrap_or(Ok(false)),
         }
     }
 }
