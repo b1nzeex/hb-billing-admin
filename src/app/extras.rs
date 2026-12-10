@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Frame, Margin, RichText, Stroke};
 use serde_json::json;
 
-use super::{Msg, Session, Tab, mini_row};
+use super::{Msg, Session, Tab};
 use crate::api::{self, Client, Invoice, Page, Service, Ticket, day, money, text, when};
 use crate::theme::{self, icon, pal};
 
@@ -505,10 +505,13 @@ impl Session {
             theme::avatar(ui, &c.client.name(), 32.0, false);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.add(egui::Label::new(theme::bold(c.client.name())).truncate());
+                ui.horizontal(|ui| {
+                    crate::art::flagged(ui, c.client.country.as_deref(), |ui| drop(ui.add(egui::Label::new(theme::bold(c.client.name())).truncate())));
+                });
                 ui.add(egui::Label::new(RichText::new(&c.client.email).size(12.0).color(p.muted)).truncate());
             });
         });
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             theme::status_pill(ui, &c.client.status);
             if c.client.credit_balance > 0 {
@@ -520,41 +523,55 @@ impl Session {
                 theme::pill(ui, &format!("{} unpaid", money(owed, &cur)), theme::Tone::Warning);
             }
         });
+        ui.add_space(8.0);
         if let Some(note) = c.client.pinned_note.as_ref().filter(|n| !n.trim().is_empty()) {
-            Frame::new().fill(p.warning.gamma_multiply(0.1)).stroke(Stroke::new(1.0, p.warning.gamma_multiply(0.4))).corner_radius(8).inner_margin(Margin::same(8)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(format!("{}  Pinned note", icon::PUSH_PIN)).size(11.0).color(p.warning));
-                ui.label(RichText::new(note).size(13.0));
-            });
+            theme::notice(ui, theme::Tone::Warning, icon::PUSH_PIN, "Pinned note", note);
         }
         if !c.services.is_empty() {
-            theme::section(ui, "Services");
-            for s in c.services.iter().take(5) {
-                let sub = [s.label.clone(), s.ip.clone()].into_iter().flatten().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
-                if mini_row(ui, &s.product.name, &sub, Some(&s.status)).clicked() {
-                    self.service = Some(s.clone());
-                    self.switch(Tab::Services);
+            let mut picked = None;
+            theme::panel_card(ui, "Services", |_| {}, |ui| {
+                for s in c.services.iter().take(5) {
+                    let sub = [s.label.clone(), s.ip.clone()].into_iter().flatten().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+                    let os = s.os_name.clone();
+                    let lead = move |ui: &egui::Ui, r: egui::Rect| crate::art::paint_os(ui, r, os.as_deref());
+                    if theme::list_row(ui, Some(&lead), &s.product.name, &sub, Some(&s.status)).clicked() {
+                        picked = Some(s.clone());
+                    }
                 }
+            });
+            if let Some(s) = picked {
+                self.service = Some(s);
+                self.switch(Tab::Services);
             }
         }
         if !c.unpaid.is_empty() {
-            theme::section(ui, "Unpaid invoices");
-            for i in c.unpaid.iter().take(4) {
-                if mini_row(ui, &format!("#{}  {}", text(&i.number), money(i.balance_due, &i.currency)), &format!("Due {}", day(&i.due_date)), Some(&i.status)).clicked() {
-                    self.invoice = Some(i.clone());
-                    self.invoice_filter = None;
-                    self.switch(Tab::Invoices);
+            let mut picked = None;
+            theme::panel_card(ui, "Unpaid invoices", |_| {}, |ui| {
+                for i in c.unpaid.iter().take(4) {
+                    if theme::list_row(ui, None, &format!("#{}  ·  {}", text(&i.number), money(i.balance_due, &i.currency)), &format!("Due {}", day(&i.due_date)), Some(&i.status)).clicked() {
+                        picked = Some(i.clone());
+                    }
                 }
+            });
+            if let Some(i) = picked {
+                self.invoice = Some(i);
+                self.invoice_filter = None;
+                self.switch(Tab::Invoices);
             }
         }
         let current = self.ticket.as_ref().map(|t| t.id.clone());
         let others: Vec<_> = c.tickets.iter().filter(|t| Some(&t.id) != current.as_ref()).take(4).cloned().collect();
         if !others.is_empty() {
-            theme::section(ui, "Other tickets");
-            for t in others {
-                if mini_row(ui, &format!("#{}  {}", text(&t.number), t.subject), &when(&t.last_reply_at), Some(&t.status)).clicked() {
-                    self.open_ticket(t.id.clone());
+            let mut picked = None;
+            theme::panel_card(ui, "Other tickets", |_| {}, |ui| {
+                for t in &others {
+                    if theme::list_row(ui, None, &format!("#{}  {}", text(&t.number), t.subject), &when(&t.last_reply_at), Some(&t.status)).clicked() {
+                        picked = Some(t.id.clone());
+                    }
                 }
+            });
+            if let Some(id) = picked {
+                self.open_ticket(id);
             }
         }
         ui.add_space(4.0);

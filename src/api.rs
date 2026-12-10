@@ -290,6 +290,9 @@ pub struct ClientRef {
     pub id: String,
     pub email: String,
     pub name: String,
+    /// Two-letter country code, from panels that send it.
+    #[serde(default)]
+    pub country: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -806,6 +809,8 @@ pub struct SearchService {
     pub name: String,
     pub label: Option<String>,
     pub status: String,
+    #[serde(default, rename = "osName")]
+    pub os_name: Option<String>,
     pub ip: Option<String>,
     pub client: ClientRef,
 }

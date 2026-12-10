@@ -11,9 +11,10 @@ use eframe::egui::{self, Color32, Frame, Margin, RichText, Stroke, vec2};
 use serde_json::json;
 
 use crate::api::{self, Api, Client, ClientRef, Invoice, Me, Order, Page, PaymentResult, PowerResult, Release, Service, TICKET_STATUSES, Ticket, day, money, text, when};
+use crate::art;
 use crate::desktop;
 use crate::store::{self, Settings};
-use crate::theme::{self, Cell, Columns, Tone, icon, pal};
+use crate::theme::{self, Cell, Columns, Lead, Tone, icon, pal};
 use crate::titlebar;
 use crate::update;
 
@@ -1449,7 +1450,10 @@ impl Session {
                         let cells = vec![
                             Cell::Two(c.name(), c.company_name.clone().unwrap_or_else(|| "Personal".into())),
                             Cell::Muted(c.email.clone()),
-                            Cell::Muted(c.country.clone().unwrap_or_default()),
+                            match c.country.as_deref().filter(|x| !x.is_empty()) {
+                                Some(code) => Cell::Rich(Lead::Flag(Some(code.into())), art::country_name(code).unwrap_or(code).into(), String::new()),
+                                None => Cell::Muted(String::new()),
+                            },
                             Cell::Text(money(c.credit_balance, &c.currency)),
                             Cell::Status(c.status.clone()),
                         ];
@@ -1474,115 +1478,121 @@ impl Session {
 
     fn client_detail(&mut self, ui: &mut egui::Ui) {
         let Some(c) = self.client.clone() else { return };
-        let p = pal(ui);
-        ui.horizontal(|ui| {
-            theme::avatar(ui, &c.name(), 44.0, false);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(theme::bold(c.name()).size(17.0));
-                theme::small(ui, c.company_name.clone().unwrap_or_else(|| c.email.clone()));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if ui.add(egui::Button::new(RichText::new(icon::X).color(p.muted)).frame(false)).clicked() {
-                    self.client = None;
+        let sub = c.company_name.clone().filter(|x| !x.is_empty()).unwrap_or_else(|| c.email.clone());
+        if theme::panel_head(ui, |ui| drop(theme::avatar(ui, &c.name(), 40.0, false)), &c.name(), &sub) {
+            self.client = None;
+            return;
+        }
+        theme::panel_status(
+            ui,
+            |ui| {
+                theme::status_pill(ui, &c.status);
+            },
+            |ui| {
+                if self.can("clients:write") && theme::tool(ui, icon::PENCIL_SIMPLE, "Edit").clicked() {
+                    self.open_modal(ModalKind::EditClient {
+                        id: c.id.clone(),
+                        first: c.first_name.clone(),
+                        last: c.last_name.clone(),
+                        company: c.company_name.clone().unwrap_or_default(),
+                        phone: c.phone.clone().unwrap_or_default(),
+                        status: c.status.clone(),
+                        was_status: c.status.clone(),
+                    });
                 }
-            });
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            theme::status_pill(ui, &c.status);
-            if self.can("clients:write") && theme::button(ui, format!("{}  Edit", icon::PENCIL_SIMPLE)).clicked() {
-                self.open_modal(ModalKind::EditClient {
-                    id: c.id.clone(),
-                    first: c.first_name.clone(),
-                    last: c.last_name.clone(),
-                    company: c.company_name.clone().unwrap_or_default(),
-                    phone: c.phone.clone().unwrap_or_default(),
-                    status: c.status.clone(),
-                    was_status: c.status.clone(),
-                });
-            }
-            if self.can("invoices:write") && theme::button(ui, format!("{}  New invoice", icon::PLUS)).clicked() {
-                self.new_invoice(Some(ClientRef { id: c.id.clone(), email: c.email.clone(), name: c.name() }));
-            }
-        });
-        ui.add_space(8.0);
-        egui::Grid::new("client-fields").num_columns(2).spacing(vec2(24.0, 10.0)).show(ui, |ui| {
-            theme::field(ui, "Email", c.email.clone());
-            theme::field(ui, "Phone", c.phone.clone().unwrap_or_default());
-            ui.end_row();
-            theme::field(ui, "Country", c.country.clone().unwrap_or_default());
-            theme::field(ui, "Credit", money(c.credit_balance, &c.currency));
-            ui.end_row();
-            theme::field(ui, "Discord", c.discord.as_ref().and_then(|d| d.username.clone()).unwrap_or_else(|| "Not linked".into()));
-            theme::field(ui, "Client since", day(&c.created_at));
-            ui.end_row();
-        });
-        if let Some(a) = c.address.as_ref().filter(|a| !a.is_empty()) {
-            theme::field(ui, "Address", format!("{}{}", a.one_line(), c.country.as_ref().map(|x| format!(", {x}")).unwrap_or_default()));
-        }
+                if self.can("invoices:write") && theme::tool(ui, icon::PLUS, "New invoice").clicked() {
+                    self.new_invoice(Some(ClientRef { id: c.id.clone(), email: c.email.clone(), name: c.name(), country: c.country.clone() }));
+                }
+            },
+        );
         if let Some(note) = c.pinned_note.as_ref().filter(|n| !n.trim().is_empty()) {
-            let p = pal(ui);
-            Frame::new().fill(p.warning.gamma_multiply(0.1)).stroke(Stroke::new(1.0, p.warning.gamma_multiply(0.4))).corner_radius(8).inner_margin(Margin::same(8)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(format!("{}  Pinned note", icon::PUSH_PIN)).size(11.0).color(p.warning));
-                ui.label(note);
-            });
+            theme::notice(ui, Tone::Warning, icon::PUSH_PIN, "Pinned note", note);
         }
-        ui.add_space(4.0);
         self.client_tools(ui, &c);
 
+        theme::panel_card(ui, "Contact", |_| {}, |ui| {
+            theme::kv(ui, "Email", c.email.clone());
+            theme::kv(ui, "Phone", c.phone.clone().unwrap_or_default());
+            let country = c.country.as_deref().filter(|x| !x.is_empty());
+            theme::kv_with(ui, "Country", |ui| match country {
+                Some(code) => art::flagged(ui, Some(code), |ui| drop(ui.add(egui::Label::new(art::country_name(code).unwrap_or(code)).truncate()))),
+                None => drop(ui.label(RichText::new("—").color(pal(ui).muted))),
+            });
+            if let Some(a) = c.address.as_ref().filter(|a| !a.is_empty()) {
+                theme::kv(ui, "Address", a.one_line());
+            }
+            theme::kv(ui, "Discord", c.discord.as_ref().and_then(|d| d.username.clone()).unwrap_or_else(|| "Not linked".into()));
+        });
+        theme::panel_card(ui, "Account", |_| {}, |ui| {
+            let credit = if c.credit_balance > 0 { RichText::new(money(c.credit_balance, &c.currency)).color(pal(ui).success) } else { RichText::new(money(c.credit_balance, &c.currency)) };
+            theme::kv(ui, "Credit", credit);
+            theme::kv(ui, "Client since", day(&c.created_at));
+        });
+
         if self.can("services:read") {
-            theme::section(ui, "Services");
-            match self.client_services.clone() {
-                None => drop(ui.spinner()),
-                Some(list) if list.is_empty() => drop(theme::small(ui, "No services")),
-                Some(list) => {
-                    for s in list {
+            let list = self.client_services.clone();
+            let mut picked = None;
+            theme::panel_card(ui, "Services", |_| {}, |ui| match &list {
+                None => theme::card_empty(ui, "Loading…"),
+                Some(l) if l.is_empty() => theme::card_empty(ui, "No services"),
+                Some(l) => {
+                    for s in l {
                         let price = format!("{} / {}", money(s.recurring_amount, &s.currency), cycle(&s.billing_cycle));
                         let sub = [s.label.clone(), s.ip.clone(), Some(price)].into_iter().flatten().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
-                        if mini_row(ui, &s.product.name, &sub, Some(&s.status)).clicked() {
-                            self.service = Some(s);
-                            self.switch(Tab::Services);
+                        let os = s.os_name.clone();
+                        let lead = move |ui: &egui::Ui, r: egui::Rect| art::paint_os(ui, r, os.as_deref());
+                        if theme::list_row(ui, Some(&lead), &s.product.name, &sub, Some(&s.status)).clicked() {
+                            picked = Some(s.clone());
                         }
                     }
                 }
+            });
+            if let Some(s) = picked {
+                self.service = Some(s);
+                self.switch(Tab::Services);
             }
         }
         if self.can("invoices:read") {
-            theme::section(ui, "Recent invoices");
-            match self.client_invoices.clone() {
-                None => drop(ui.spinner()),
-                Some(list) if list.is_empty() => drop(theme::small(ui, "No invoices")),
-                Some(list) => {
-                    for i in list {
-                        if mini_row(ui, &format!("#{}  {}", text(&i.number), money(i.total, &i.currency)), &format!("Due {}", day(&i.due_date)), Some(&i.status)).clicked() {
-                            self.invoice = Some(i);
-                            self.invoice_filter = None;
-                            self.switch(Tab::Invoices);
+            let list = self.client_invoices.clone();
+            let mut picked = None;
+            theme::panel_card(ui, "Recent invoices", |_| {}, |ui| match &list {
+                None => theme::card_empty(ui, "Loading…"),
+                Some(l) if l.is_empty() => theme::card_empty(ui, "No invoices"),
+                Some(l) => {
+                    for i in l {
+                        if theme::list_row(ui, None, &format!("#{}  ·  {}", text(&i.number), money(i.total, &i.currency)), &format!("Due {}", day(&i.due_date)), Some(&i.status)).clicked() {
+                            picked = Some(i.clone());
                         }
                     }
                 }
+            });
+            if let Some(i) = picked {
+                self.invoice = Some(i);
+                self.invoice_filter = None;
+                self.switch(Tab::Invoices);
             }
         }
         if self.can("tickets:read") {
-            theme::section(ui, "Recent tickets");
-            match self.client_tickets.clone() {
-                None => drop(ui.spinner()),
-                Some(list) if list.is_empty() => drop(theme::small(ui, "No tickets")),
-                Some(list) => {
-                    for t in list {
-                        if mini_row(ui, &format!("#{}  {}", text(&t.number), t.subject), &when(&t.last_reply_at), Some(&t.status)).clicked() {
-                            self.ticket_filter = TicketFilter::All;
-                            self.switch(Tab::Tickets);
-                            self.open_ticket(t.id.clone());
+            let list = self.client_tickets.clone();
+            let mut picked = None;
+            theme::panel_card(ui, "Recent tickets", |_| {}, |ui| match &list {
+                None => theme::card_empty(ui, "Loading…"),
+                Some(l) if l.is_empty() => theme::card_empty(ui, "No tickets"),
+                Some(l) => {
+                    for t in l {
+                        if theme::list_row(ui, None, &format!("#{}  {}", text(&t.number), t.subject), &when(&t.last_reply_at), Some(&t.status)).clicked() {
+                            picked = Some(t.id.clone());
                         }
                     }
                 }
+            });
+            if let Some(id) = picked {
+                self.ticket_filter = TicketFilter::All;
+                self.switch(Tab::Tickets);
+                self.open_ticket(id);
             }
         }
-        ui.add_space(10.0);
-        ui.hyperlink_to(format!("{}  Open in the panel", icon::ARROW_SQUARE_OUT), self.admin_url(&format!("clients/{}", c.id)));
+        theme::panel_footer(ui, self.admin_url(&format!("clients/{}", c.id)));
     }
 
     // --- Services -----------------------------------------------------------------------
@@ -1627,8 +1637,8 @@ impl Session {
                         let selected = self.service.as_ref().is_some_and(|x| x.id == s.id);
                         let mut cells = if bulk { vec![Cell::Muted(String::new())] } else { Vec::new() };
                         cells.extend([
-                            Cell::Two(s.product.name.clone(), s.label.clone().unwrap_or_default()),
-                            Cell::Text(s.client.name.clone()),
+                            Cell::Rich(Lead::Os(s.os_name.clone()), s.product.name.clone(), [s.label.clone(), s.os_name.clone()].into_iter().flatten().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ")),
+                            Cell::Rich(Lead::Flag(s.client.country.clone()), s.client.name.clone(), String::new()),
                             Cell::Muted(s.ip.clone().unwrap_or_default()),
                             Cell::Text(format!("{} / {}", money(s.recurring_amount, &s.currency), cycle(&s.billing_cycle))),
                             Cell::Muted(day(&s.next_due_date)),
@@ -1672,116 +1682,75 @@ impl Session {
 
     fn service_detail(&mut self, ui: &mut egui::Ui) {
         let Some(s) = self.service.clone() else { return };
-        let p = pal(ui);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(theme::bold(&s.product.name).size(17.0));
-                theme::small(ui, s.label.clone().unwrap_or_else(|| "No label".into()));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if ui.add(egui::Button::new(RichText::new(icon::X).color(p.muted)).frame(false)).clicked() {
-                    self.service = None;
+        let sub = [s.label.clone(), s.ip.clone()].into_iter().flatten().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+        if theme::panel_head(ui, |ui| drop(art::os_icon(ui, s.os_name.as_deref(), 40.0)), &s.product.name, &sub) {
+            self.service = None;
+            return;
+        }
+        let can_write = self.can("services:write");
+        theme::panel_status(
+            ui,
+            |ui| {
+                theme::status_pill(ui, &s.status);
+                if let Some(power) = &s.power_state {
+                    let tone = if power.eq_ignore_ascii_case("running") || power.eq_ignore_ascii_case("on") { Tone::Success } else { Tone::Neutral };
+                    theme::pill(ui, &format!("{}  {}", icon::POWER, theme::status_label(power)), tone);
                 }
-            });
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            theme::status_pill(ui, &s.status);
-            if self.can("services:write") && theme::button(ui, format!("{}  Edit", icon::PENCIL_SIMPLE)).clicked() {
-                self.open_modal(ModalKind::EditService {
-                    service: s.clone(),
-                    label: s.label.clone().unwrap_or_default(),
-                    status: s.status.clone(),
-                    cycle: s.billing_cycle.clone(),
-                    price: cents_input(s.recurring_amount),
-                    due: day(&s.next_due_date),
-                });
-            }
-            if let Some(power) = &s.power_state {
-                let tone = if power.eq_ignore_ascii_case("running") || power.eq_ignore_ascii_case("on") { Tone::Success } else { Tone::Neutral };
-                theme::pill(ui, &format!("{}  {}", icon::POWER, theme::status_label(power)), tone);
-            }
-        });
-        if let Some(sus) = &s.suspension {
-            ui.add_space(6.0);
-            let reason = [sus.reason.clone(), sus.message.clone()].into_iter().flatten().collect::<Vec<_>>().join(": ");
-            ui.label(RichText::new(format!("{}  Suspended{}", icon::WARNING, if reason.is_empty() { String::new() } else { format!(" ({reason})") })).color(p.warning));
-        }
-        ui.add_space(8.0);
-        if ui.link(RichText::new(format!("{}  {}", icon::USERS, s.client.name))).clicked() {
-            self.search = s.client.email.clone();
-            self.switch(Tab::Clients);
-            self.load_clients();
-        }
-        ui.add_space(6.0);
-        egui::Grid::new("service-fields").num_columns(2).spacing(vec2(24.0, 10.0)).show(ui, |ui| {
-            theme::field(ui, "IP address", s.ip.clone().unwrap_or_default());
-            theme::field(ui, "Data center", s.data_center.as_ref().map(|d| d.name.clone()).unwrap_or_default());
-            ui.end_row();
-            theme::field(ui, "Price", format!("{} / {}", money(s.recurring_amount, &s.currency), cycle(&s.billing_cycle)));
-            theme::field(ui, "Next due", day(&s.next_due_date));
-            ui.end_row();
-            theme::field(ui, "Operating system", s.os_name.clone().unwrap_or_default());
-            theme::field(ui, "Registered", day(&s.registration_date));
-            ui.end_row();
-        });
-        if !s.additional_ips.is_empty() {
-            theme::section(ui, "Additional IPs");
-            ui.label(s.additional_ips.join(", "));
-        }
-        if !s.options.is_empty() {
-            theme::section(ui, "Options");
-            for o in &s.options {
-                ui.horizontal(|ui| {
-                    theme::muted(ui, &o.name);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(text(&o.value)));
-                });
-            }
-        }
-
-        if self.can("services:write") {
-            theme::section(ui, "Actions");
-            if self.service_busy {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    theme::muted(ui, "Waiting for the server…");
-                });
-            } else {
-                if s.status == "ACTIVE" && !s.power_actions().is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        for (action, label) in s.power_actions() {
-                            let glyph = match *action {
-                                "start" => icon::PLAY,
-                                "restart" => icon::ARROW_CLOCKWISE,
-                                _ => icon::POWER,
-                            };
-                            if theme::button(ui, format!("{glyph}  {label}")).clicked() {
-                                self.confirm(
-                                    format!("{label} {}?", s.title()),
-                                    format!("This sends {} to the server for {}.", label.to_lowercase(), s.client.name),
-                                    label,
-                                    *action != "start",
-                                    Action::Power { id: s.id.clone(), action },
-                                );
-                            }
-                        }
+            },
+            |ui| {
+                if can_write && theme::tool(ui, icon::PENCIL_SIMPLE, "Edit").clicked() {
+                    self.open_modal(ModalKind::EditService {
+                        service: s.clone(),
+                        label: s.label.clone().unwrap_or_default(),
+                        status: s.status.clone(),
+                        cycle: s.billing_cycle.clone(),
+                        price: cents_input(s.recurring_amount),
+                        due: day(&s.next_due_date),
                     });
                 }
-                ui.horizontal(|ui| {
-                    if s.status == "ACTIVE" && theme::danger(ui, format!("{}  Suspend", icon::PAUSE)).clicked() {
-                        self.open_modal(ModalKind::Suspend { id: s.id.clone(), name: s.title(), reason: String::new() });
-                    }
-                    if s.status == "SUSPENDED" && theme::primary(ui, format!("{}  Unsuspend", icon::PLAY)).clicked() {
-                        self.confirm(format!("Unsuspend {}?", s.title()), "It's turned back on at its server, and billing treats it as active again.", "Unsuspend", false, Action::Unsuspend(s.id.clone()));
-                    }
-                });
-            }
+            },
+        );
+        if let Some(sus) = &s.suspension {
+            let reason = [sus.reason.clone(), sus.message.clone()].into_iter().flatten().collect::<Vec<_>>().join(": ");
+            theme::notice(ui, Tone::Warning, icon::WARNING, "Suspended", &reason);
         }
-        ui.add_space(10.0);
-        self.service_tools(ui, &s);
-        ui.add_space(10.0);
-        ui.hyperlink_to(format!("{}  Open in the panel", icon::ARROW_SQUARE_OUT), self.admin_url(&format!("services/{}", s.id)));
+        if can_write {
+            self.service_actions(ui, &s);
+        }
+
+        theme::panel_card(ui, "Overview", |_| {}, |ui| {
+            let mut open_client = false;
+            theme::kv_with(ui, "Client", |ui| {
+                art::flagged(ui, s.client.country.as_deref(), |ui| {
+                    open_client = ui.add(egui::Link::new(RichText::new(&s.client.name))).on_hover_text(&s.client.email).clicked();
+                });
+            });
+            if open_client {
+                self.search = s.client.email.clone();
+                self.switch(Tab::Clients);
+                self.load_clients();
+            }
+            theme::kv(ui, "Operating system", s.os_name.clone().unwrap_or_default());
+            theme::kv(ui, "Data center", s.data_center.as_ref().map(|d| d.name.clone()).unwrap_or_default());
+        });
+        theme::panel_card(ui, "Billing", |_| {}, |ui| {
+            theme::kv(ui, "Price", format!("{} / {}", money(s.recurring_amount, &s.currency), cycle(&s.billing_cycle)));
+            theme::kv(ui, "Next due", day(&s.next_due_date));
+            theme::kv(ui, "Registered", day(&s.registration_date));
+        });
+        self.live_card(ui, &s);
+        self.network_card(ui, &s);
+        if !s.options.is_empty() {
+            theme::panel_card(ui, "Configuration", |_| {}, |ui| {
+                for o in &s.options {
+                    theme::kv(ui, &o.name, text(&o.value));
+                }
+            });
+        }
+        if can_write {
+            self.service_danger(ui, &s);
+        }
+        theme::panel_footer(ui, self.admin_url(&format!("services/{}", s.id)));
     }
 
     // --- Invoices -----------------------------------------------------------------------
@@ -1831,7 +1800,7 @@ impl Session {
                         let mut cells = if bulk { vec![Cell::Muted(String::new())] } else { Vec::new() };
                         cells.extend([
                             Cell::Text(format!("#{}", text(&inv.number))),
-                            Cell::Text(inv.client.name.clone()),
+                            Cell::Rich(Lead::Flag(inv.client.country.clone()), inv.client.name.clone(), String::new()),
                             Cell::Muted(day(&inv.issue_date)),
                             Cell::Muted(day(&inv.due_date)),
                             Cell::Text(money(inv.total, &inv.currency)),
@@ -1878,130 +1847,114 @@ impl Session {
         let Some(inv) = self.invoice.clone() else { return };
         let p = pal(ui);
         let cur = inv.currency.clone();
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(theme::bold(format!("Invoice #{}", text(&inv.number))).size(17.0));
-                theme::small(ui, &inv.client.name);
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if ui.add(egui::Button::new(RichText::new(icon::X).color(p.muted)).frame(false)).clicked() {
-                    self.invoice = None;
-                }
-            });
-        });
-        ui.add_space(6.0);
+        let tone = theme::status_tone(&inv.status);
+        if theme::panel_head(ui, |ui| drop(theme::icon_tile(ui, icon::RECEIPT, tone, 40.0)), &format!("Invoice #{}", text(&inv.number)), &money(inv.total, &cur)) {
+            self.invoice = None;
+            return;
+        }
         let can_write = self.can("invoices:write");
         let editable = can_write && inv.status == "UNPAID";
-        ui.horizontal(|ui| {
-            theme::status_pill(ui, &inv.status);
-            if can_write && theme::button(ui, format!("{}  Edit", icon::PENCIL_SIMPLE)).clicked() {
-                self.open_modal(ModalKind::EditInvoice { id: inv.id.clone(), number: text(&inv.number), due: day(&inv.due_date), notes: inv.notes.clone().unwrap_or_default() });
-            }
-        });
-        ui.add_space(8.0);
-        egui::Grid::new("invoice-fields").num_columns(2).spacing(vec2(24.0, 10.0)).show(ui, |ui| {
-            theme::field(ui, "Issued", day(&inv.issue_date));
-            theme::field(ui, "Due", day(&inv.due_date));
-            ui.end_row();
-            theme::field(ui, "Paid", day(&inv.paid_at));
-            theme::field(ui, "Balance due", money(inv.balance_due, &cur));
-            ui.end_row();
-        });
-
-        theme::section(ui, "Items");
-        theme::card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let mut remove = None;
-            for it in &inv.items {
-                let label = if it.taxable || inv.tax == 0 { it.description.clone() } else { format!("{} (no tax)", it.description) };
-                if editable {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(label).truncate());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new(RichText::new(icon::TRASH).color(p.muted)).frame(false)).on_hover_text("Remove this line").clicked() {
-                                remove = Some(it.id.clone());
-                            }
-                            ui.label(money(it.amount, &cur));
-                        });
-                    });
-                } else {
-                    amount_line(ui, &label, &money(it.amount, &cur), false);
+        theme::panel_status(
+            ui,
+            |ui| {
+                theme::status_pill(ui, &inv.status);
+            },
+            |ui| {
+                if can_write && theme::tool(ui, icon::PENCIL_SIMPLE, "Edit").clicked() {
+                    self.open_modal(ModalKind::EditInvoice { id: inv.id.clone(), number: text(&inv.number), due: day(&inv.due_date), notes: inv.notes.clone().unwrap_or_default() });
                 }
-            }
-            if editable && ui.link(format!("{}  Add a line", icon::PLUS)).clicked() {
-                self.open_modal(ModalKind::AddLine { invoice_id: inv.id.clone(), number: text(&inv.number), description: String::new(), amount: String::new(), taxable: true });
-            }
-            if let Some(item) = remove {
-                let (api, id) = (self.api.clone(), inv.id.clone());
-                self.jobs.run(move || Msg::InvoiceSaved(api.delete(&format!("/invoices/{id}/items/{item}")), "Line removed from invoice"));
-            }
-            ui.separator();
-            amount_line(ui, "Subtotal", &money(inv.subtotal, &cur), false);
-            if inv.tax != 0 {
-                amount_line(ui, inv.tax_name.as_deref().unwrap_or("Tax"), &money(inv.tax, &cur), false);
-            }
-            amount_line(ui, "Total", &money(inv.total, &cur), true);
-            if inv.balance_due > 0 {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Balance due").color(p.warning));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(theme::bold(money(inv.balance_due, &cur)).color(p.warning)));
-                });
-            }
-        });
-
-        if let Some(notes) = inv.notes.as_ref().filter(|n| !n.is_empty()) {
-            theme::section(ui, "Notes");
-            ui.label(notes);
-        }
-
-        if !inv.payments.is_empty() {
-            theme::section(ui, "Payments");
-            for pay in &inv.payments {
-                let what = pay.description.clone().unwrap_or_else(|| pay.gateway.clone());
-                let fee = if pay.fee > 0 { format!(" · fee {}", money(pay.fee, &cur)) } else { String::new() };
-                let sub = format!("{} · {}{}{fee}", day(&pay.created_at), pay.gateway, pay.reference.as_ref().map(|r| format!(" · {r}")).unwrap_or_default());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(what);
-                        theme::small(ui, sub);
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(money(pay.amount, &cur)));
-                });
-            }
-        }
-
+            },
+        );
         if can_write {
-            let payable = matches!(inv.status.as_str(), "UNPAID" | "COLLECTIONS") && inv.balance_due > 0;
-            let cancellable = inv.status == "UNPAID" && inv.payments.is_empty();
-            if payable || cancellable {
-                theme::section(ui, "Actions");
-                ui.horizontal(|ui| {
-                    if payable && theme::primary(ui, format!("{}  Record payment", icon::CURRENCY_DOLLAR)).clicked() {
-                        self.open_modal(ModalKind::Payment {
-                            amount: format!("{}.{:02}", inv.balance_due / 100, inv.balance_due % 100),
-                            invoice: inv.clone(),
-                            method: "Bank transfer".into(),
-                            reference: String::new(),
-                            fee: String::new(),
-                        });
-                    }
-                    if cancellable && theme::danger(ui, format!("{}  Cancel invoice", icon::PROHIBIT)).clicked() {
-                        self.confirm(
-                            format!("Cancel invoice #{}?", text(&inv.number)),
-                            "Anything waiting on it (an upgrade, add-on, IP or remote hands order) is cancelled too. This can only be undone in the panel.",
-                            "Cancel invoice",
-                            true,
-                            Action::CancelInvoice(inv.id.clone()),
-                        );
-                    }
-                });
-            }
             self.invoice_tools(ui, &inv);
         }
-        ui.add_space(10.0);
-        ui.hyperlink_to(format!("{}  Open in the panel", icon::ARROW_SQUARE_OUT), self.admin_url(&format!("invoices/{}", inv.id)));
+
+        theme::panel_card(ui, "Overview", |_| {}, |ui| {
+            let mut open_client = false;
+            theme::kv_with(ui, "Client", |ui| {
+                art::flagged(ui, inv.client.country.as_deref(), |ui| {
+                    open_client = ui.add(egui::Link::new(RichText::new(&inv.client.name))).on_hover_text(&inv.client.email).clicked();
+                });
+            });
+            if open_client {
+                self.search = inv.client.email.clone();
+                self.switch(Tab::Clients);
+                self.load_clients();
+            }
+            theme::kv(ui, "Issued", day(&inv.issue_date));
+            theme::kv(ui, "Due", day(&inv.due_date));
+            theme::kv(ui, "Paid", day(&inv.paid_at));
+        });
+
+        let mut add_line = false;
+        let mut remove = None;
+        theme::panel_card(
+            ui,
+            "Items",
+            |ui| {
+                if editable {
+                    add_line = theme::card_link(ui, "Add a line");
+                }
+            },
+            |ui| {
+                for it in &inv.items {
+                    let label = if it.taxable || inv.tax == 0 { it.description.clone() } else { format!("{} (no tax)", it.description) };
+                    theme::kv_with(ui, "", |ui| {
+                        if editable && ui.add(egui::Button::new(RichText::new(icon::TRASH).color(p.muted)).frame(false)).on_hover_text("Remove this line").clicked() {
+                            remove = Some(it.id.clone());
+                        }
+                        ui.label(money(it.amount, &cur));
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(label).truncate()));
+                    });
+                }
+                theme::kv(ui, "Subtotal", money(inv.subtotal, &cur));
+                if inv.tax != 0 {
+                    theme::kv(ui, inv.tax_name.as_deref().unwrap_or("Tax"), money(inv.tax, &cur));
+                }
+                theme::kv(ui, "Total", theme::bold(money(inv.total, &cur)));
+                if inv.balance_due > 0 {
+                    theme::kv(ui, "Balance due", theme::bold(money(inv.balance_due, &cur)).color(p.warning));
+                }
+            },
+        );
+        if add_line {
+            self.open_modal(ModalKind::AddLine { invoice_id: inv.id.clone(), number: text(&inv.number), description: String::new(), amount: String::new(), taxable: true });
+        }
+        if let Some(item) = remove {
+            let (api, id) = (self.api.clone(), inv.id.clone());
+            self.jobs.run(move || Msg::InvoiceSaved(api.delete(&format!("/invoices/{id}/items/{item}")), "Line removed from invoice"));
+        }
+
+        if let Some(notes) = inv.notes.as_ref().filter(|n| !n.is_empty()) {
+            theme::panel_card(ui, "Notes", |_| {}, |ui| theme::card_text(ui, |ui| drop(ui.label(notes))));
+        }
+        if !inv.payments.is_empty() {
+            theme::panel_card(ui, "Payments", |_| {}, |ui| {
+                for pay in &inv.payments {
+                    let what = pay.description.clone().unwrap_or_else(|| pay.gateway.clone());
+                    let fee = if pay.fee > 0 { format!(" · fee {}", money(pay.fee, &cur)) } else { String::new() };
+                    let sub = format!("{} · {}{}{fee}", day(&pay.created_at), pay.gateway, pay.reference.as_ref().map(|r| format!(" · {r}")).unwrap_or_default());
+                    theme::list_row(ui, None, &format!("{}  ·  {what}", money(pay.amount, &cur)), &sub, None);
+                }
+            });
+        }
+
+        if can_write && inv.status == "UNPAID" && inv.payments.is_empty() {
+            let mut cancel = false;
+            theme::danger_zone(ui, |ui| {
+                cancel = theme::danger_row(ui, "Cancel invoice", "Also cancels anything waiting on it", "Cancel invoice");
+            });
+            if cancel {
+                self.confirm(
+                    format!("Cancel invoice #{}?", text(&inv.number)),
+                    "Anything waiting on it (an upgrade, add-on, IP or remote hands order) is cancelled too. This can only be undone in the panel.",
+                    "Cancel invoice",
+                    true,
+                    Action::CancelInvoice(inv.id.clone()),
+                );
+            }
+        }
+        theme::panel_footer(ui, self.admin_url(&format!("invoices/{}", inv.id)));
     }
 
     // --- Tickets ------------------------------------------------------------------------
@@ -2216,7 +2169,7 @@ impl Session {
                         let status = if o.fraud_hold { Cell::Pill("Held".into(), Tone::Warning) } else { Cell::Status(o.status.clone()) };
                         let cells = vec![
                             Cell::Text(format!("#{}", text(&o.number))),
-                            Cell::Two(o.client.name.clone(), o.services.iter().map(|s| s.product.name.clone()).collect::<Vec<_>>().join(", ")),
+                            Cell::Rich(Lead::Flag(o.client.country.clone()), o.client.name.clone(), o.services.iter().map(|s| s.product.name.clone()).collect::<Vec<_>>().join(", ")),
                             Cell::Text(o.invoice.as_ref().map(|i| money(i.total, &i.currency)).unwrap_or_default()),
                             status,
                             Cell::Muted(when(&o.created_at)),
@@ -2241,59 +2194,87 @@ impl Session {
     }
 
     fn order_detail(&mut self, ui: &mut egui::Ui, o: &Order) {
-        let p = pal(ui);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(theme::bold(format!("Order #{}", text(&o.number))).size(17.0));
-                theme::small(ui, format!("{} · {}", o.client.name, o.client.email));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if ui.add(egui::Button::new(RichText::new(icon::X).color(p.muted)).frame(false)).clicked() {
-                    self.order = None;
+        let tone = if o.fraud_hold { Tone::Warning } else { theme::status_tone(&o.status) };
+        if theme::panel_head(ui, |ui| drop(theme::icon_tile(ui, icon::SHOPPING_CART, tone, 40.0)), &format!("Order #{}", text(&o.number)), &when(&o.created_at)) {
+            self.order = None;
+            return;
+        }
+        theme::panel_status(
+            ui,
+            |ui| {
+                theme::status_pill(ui, &o.status);
+                if o.fraud_hold {
+                    theme::pill(ui, &format!("{}  Held", icon::SHIELD_WARNING), Tone::Warning);
                 }
-            });
-        });
-        ui.add_space(6.0);
-        theme::status_pill(ui, &o.status);
+            },
+            |_| {},
+        );
         if o.fraud_hold {
-            ui.add_space(6.0);
-            ui.label(RichText::new(format!("{}  Held: {}", icon::WARNING, o.fraud_hold_reason.clone().unwrap_or_else(|| "no reason given".into()))).color(p.warning));
+            let mut body = o.fraud_hold_reason.clone().unwrap_or_else(|| "No reason given.".into());
+            if let Some(fr) = &o.fraud_record {
+                body.push_str(&format!("\nFraudRecord score {} from {} reports", text(&fr["score"]), text(&fr["reports"])));
+            }
+            theme::notice(ui, Tone::Warning, icon::WARNING, "Held for review", &body);
         }
-        if let Some(fr) = &o.fraud_record {
-            theme::small(ui, format!("FraudRecord score {} from {} reports", text(&fr["score"]), text(&fr["reports"])));
+        let pending = o.status == "PENDING" && self.can("orders:write");
+        if pending {
+            if self.order_busy {
+                ui.spinner();
+                ui.add_space(12.0);
+            } else {
+                let id = o.id.clone();
+                theme::tools(ui, |ui| {
+                    if o.fraud_hold && theme::primary(ui, format!("{}  Release hold", icon::CHECK)).clicked() {
+                        self.confirm("Release this order?", "The client can pay, and setup continues as normal.", "Release", false, Action::Order { id: id.clone(), action: "release-hold", fraud: false });
+                    }
+                    if theme::tool(ui, icon::CHECK_CIRCLE, "Accept").clicked() {
+                        self.confirm("Accept this order?", "Its services are set up now.", "Accept", false, Action::Order { id: id.clone(), action: "accept", fraud: false });
+                    }
+                });
+            }
         }
+        theme::panel_card(ui, "Overview", |_| {}, |ui| {
+            let mut open_client = false;
+            theme::kv_with(ui, "Client", |ui| {
+                art::flagged(ui, o.client.country.as_deref(), |ui| {
+                    open_client = ui.add(egui::Link::new(RichText::new(&o.client.name))).on_hover_text(&o.client.email).clicked();
+                });
+            });
+            if open_client {
+                self.search = o.client.email.clone();
+                self.switch(Tab::Clients);
+                self.load_clients();
+            }
+            theme::kv(ui, "Placed", when(&o.created_at));
+        });
         if let Some(i) = &o.invoice {
-            theme::section(ui, "Invoice");
-            mini_row(ui, &format!("#{}  {}", text(&i.number), money(i.total, &i.currency)), "", Some(&i.status));
+            theme::panel_card(ui, "Invoice", |_| {}, |ui| {
+                theme::list_row(ui, None, &format!("#{}  ·  {}", text(&i.number), money(i.total, &i.currency)), "", Some(&i.status));
+            });
         }
-        theme::section(ui, "Services");
-        for s in &o.services {
-            ui.label(format!("{} {}", s.product.name, s.label.clone().unwrap_or_default()));
-        }
-        if o.status != "PENDING" || !self.can("orders:write") {
-            return;
-        }
-        theme::section(ui, "Actions");
-        if self.order_busy {
-            ui.spinner();
-            return;
-        }
-        let id = o.id.clone();
-        ui.horizontal_wrapped(|ui| {
-            if o.fraud_hold && theme::primary(ui, "Release hold").clicked() {
-                self.confirm("Release this order?", "The client can pay, and setup continues as normal.", "Release", false, Action::Order { id: id.clone(), action: "release-hold", fraud: false });
+        theme::panel_card(ui, "Services", |_| {}, |ui| {
+            if o.services.is_empty() {
+                theme::card_empty(ui, "None");
             }
-            if theme::button(ui, "Accept").clicked() {
-                self.confirm("Accept this order?", "Its services are set up now.", "Accept", false, Action::Order { id: id.clone(), action: "accept", fraud: false });
+            for s in &o.services {
+                theme::kv(ui, &s.product.name, s.label.clone().unwrap_or_default());
             }
-            if theme::button(ui, "Cancel").clicked() {
+        });
+        if pending && !self.order_busy {
+            let (mut cancel, mut fraud) = (false, false);
+            theme::danger_zone(ui, |ui| {
+                cancel = theme::danger_row(ui, "Cancel", "Cancels its unpaid invoice too", "Cancel order");
+                fraud = theme::danger_row(ui, "Cancel as fraud", "Marks it as fraud and cancels its invoice", "Cancel as fraud");
+            });
+            let id = o.id.clone();
+            if cancel {
                 self.confirm("Cancel this order?", "Its unpaid invoice is cancelled too.", "Cancel order", true, Action::Order { id: id.clone(), action: "cancel", fraud: false });
             }
-            if theme::danger(ui, "Cancel as fraud").clicked() {
-                self.confirm("Cancel this order as fraud?", "The order is marked as fraud and its unpaid invoice is cancelled.", "Cancel as fraud", true, Action::Order { id: id.clone(), action: "cancel", fraud: true });
+            if fraud {
+                self.confirm("Cancel this order as fraud?", "The order is marked as fraud and its unpaid invoice is cancelled.", "Cancel as fraud", true, Action::Order { id, action: "cancel", fraud: true });
             }
-        });
+        }
+        theme::panel_footer(ui, self.admin_url(&format!("orders/{}", o.id)));
     }
 
     // --- Forms and confirmations ----------------------------------------------------------
@@ -2452,7 +2433,7 @@ impl Session {
                                     }
                                     for c in results.iter().take(6) {
                                         if ui.selectable_label(false, format!("{}  {}", c.name(), c.email)).clicked() {
-                                            form.client = Some(ClientRef { id: c.id.clone(), email: c.email.clone(), name: c.name() });
+                                            form.client = Some(ClientRef { id: c.id.clone(), email: c.email.clone(), name: c.name(), country: c.country.clone() });
                                         }
                                     }
                                 }
@@ -2729,47 +2710,6 @@ fn nav_item(ui: &mut egui::Ui, glyph: &str, label: &str, on: bool, badge: Option
         ui.painter().galley(pill.center() - galley.size() / 2.0, galley, text_color);
     }
     resp
-}
-
-/// A compact clickable line in a detail panel.
-fn mini_row(ui: &mut egui::Ui, title: &str, sub: &str, status: Option<&str>) -> egui::Response {
-    let p = pal(ui);
-    let height = if sub.is_empty() { 34.0 } else { 46.0 };
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::click());
-    // The full text on hover, for names cut short.
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if sub.is_empty() { title.to_string() } else { format!("{title}\n{sub}") });
-    ui.painter().rect(rect, 8, if resp.hovered() { p.raised } else { p.surface }, Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
-    let mut text_area = rect.shrink2(vec2(10.0, 4.0));
-
-    // The tag goes on the right first, so the text is cut short before it, not under it.
-    if let Some(s) = status {
-        let color = theme::status_tone(s).color(p);
-        let galley = ui.painter().layout_no_wrap(theme::status_label(s), egui::FontId::proportional(12.0), color);
-        let tag = egui::Rect::from_min_size(egui::pos2(text_area.right() - galley.size().x - 16.0, rect.center().y - 10.0), vec2(galley.size().x + 16.0, 20.0));
-        ui.painter().rect_filled(tag, 10, color.gamma_multiply(0.16));
-        ui.painter().galley(tag.center() - galley.size() / 2.0, galley, color);
-        text_area.max.x = tag.left() - 10.0;
-    }
-
-    let lines = if sub.is_empty() { 18.0 } else { 33.0 };
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_area).layout(egui::Layout::top_down(egui::Align::Min)));
-    child.set_clip_rect(text_area.intersect(ui.clip_rect()));
-    child.spacing_mut().item_spacing.y = 1.0;
-    child.add_space(((text_area.height() - lines) / 2.0).max(0.0));
-    child.add(egui::Label::new(RichText::new(title).color(p.ink)).truncate());
-    if !sub.is_empty() {
-        child.add(egui::Label::new(RichText::new(sub).size(12.0).color(p.muted)).truncate());
-    }
-    ui.add_space(2.0);
-    resp
-}
-
-fn amount_line(ui: &mut egui::Ui, label: &str, amount: &str, strong: bool) {
-    ui.horizontal(|ui| {
-        let l = if strong { theme::bold(label) } else { RichText::new(label) };
-        ui.add(egui::Label::new(l).truncate());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(if strong { theme::bold(amount) } else { RichText::new(amount) }));
-    });
 }
 
 fn cycle(c: &str) -> &str {

@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::{Modal, ModalKind, Msg, Session, load_more, merge, page_query};
 use crate::api::{JOB_STATUSES, Job, Page, text, when};
-use crate::theme::{self, Cell, Columns, Tone, icon, pal};
+use crate::theme::{self, Cell, Columns, Lead, Tone, icon, pal};
 
 /// Jobs that still need someone: every status before done.
 const OPEN: [&str; 4] = ["REQUESTED", "SCHEDULED", "IN_PROGRESS", "AWAITING_CLIENT"];
@@ -179,7 +179,7 @@ impl Session {
                         let cells = vec![
                             Cell::Muted(format!("#{}", text(&j.number))),
                             Cell::Two(task, service),
-                            Cell::Text(j.client.name.clone()),
+                            Cell::Rich(Lead::Flag(j.client.country.clone()), j.client.name.clone(), String::new()),
                             Cell::Muted(j.data_center.as_ref().map(|d| d.name.clone()).unwrap_or_default()),
                             Cell::Muted(local(&j.scheduled_start)),
                             Cell::Pill(status_name(&j.status), tone(&j.status)),
@@ -206,117 +206,96 @@ impl Session {
     fn job_detail(&mut self, ui: &mut egui::Ui) {
         let Some(j) = self.jb.job.clone() else { return };
         let p = pal(ui);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(theme::bold(format!("Job #{}", text(&j.number))).size(17.0));
-                theme::small(ui, &j.task);
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if ui.add(egui::Button::new(RichText::new(icon::X).color(p.muted)).frame(false)).clicked() {
-                    self.jb.job = None;
-                }
-            });
-        });
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            theme::pill(ui, &status_name(&j.status), tone(&j.status));
-            if j.urgent {
-                theme::pill(ui, &format!("{}  Urgent", icon::LIGHTNING), Tone::Danger);
-            }
-            if j.power_off_allowed {
-                theme::pill(ui, "Power off allowed", Tone::Neutral);
-            }
-            if j.data_loss_accepted {
-                theme::pill(ui, "Data loss accepted", Tone::Warning);
-            }
-        });
-        ui.add_space(8.0);
-        egui::Grid::new("job-fields").num_columns(2).spacing(vec2(24.0, 10.0)).show(ui, |ui| {
-            theme::field(ui, "Client", j.client.name.clone());
-            theme::field(ui, "Service", [Some(j.service.name.clone()), j.service.label.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · "));
-            ui.end_row();
-            theme::field(ui, "Data center", j.data_center.as_ref().map(|d| d.name.clone()).unwrap_or_default());
-            theme::field(ui, "Scheduled", [local(&j.scheduled_start), local(&j.scheduled_end)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" – "));
-            ui.end_row();
-            theme::field(ui, "Technician", j.technician.clone().unwrap_or_default());
-            theme::field(ui, "Responsible", j.assigned_to.as_ref().map(|a| a.name.clone()).unwrap_or_default());
-            ui.end_row();
-            theme::field(ui, "Time used", format!("{} min", j.minutes_used));
-            theme::field(ui, "Requested", when(&j.created_at));
-            ui.end_row();
-        });
-        if let Some(summary) = j.summary.as_ref().filter(|s| !s.is_empty()) {
-            theme::section(ui, "Summary");
-            ui.label(summary);
+        if theme::panel_head(ui, |ui| drop(theme::icon_tile(ui, icon::WRENCH, tone(&j.status), 40.0)), &format!("Job #{}", text(&j.number)), &j.task) {
+            self.jb.job = None;
+            return;
         }
-        theme::section(ui, "What the client asked");
-        theme::card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(if j.details.is_empty() { "—" } else { &j.details });
-            if let Some(pref) = j.preference.as_ref().filter(|p| !p.is_empty()) {
-                theme::small(ui, format!("Preferred time: {pref}"));
-            }
-        });
-
-        if self.can("remotehands:write") {
-            theme::section(ui, "Actions");
-            if self.jb.busy {
-                ui.spinner();
-            } else {
-                let id = j.id.clone();
-                let mut open: Option<ModalKind> = None;
-                let action = |to: &'static str, label: &'static str| ModalKind::JobAction { id: id.clone(), to, label, message: String::new(), refund: false };
-                ui.horizontal_wrapped(|ui| match j.status.as_str() {
-                    "REQUESTED" | "SCHEDULED" | "AWAITING_CLIENT" => {
-                        if j.status != "AWAITING_CLIENT" && theme::primary(ui, format!("{}  Start", icon::PLAY)).clicked() {
+        theme::panel_status(
+            ui,
+            |ui| {
+                theme::pill(ui, &status_name(&j.status), tone(&j.status));
+                if j.urgent {
+                    theme::pill(ui, &format!("{}  Urgent", icon::LIGHTNING), Tone::Danger);
+                }
+            },
+            |_| {},
+        );
+        let can_write = self.can("remotehands:write");
+        let mut open: Option<ModalKind> = None;
+        let id = j.id.clone();
+        let action = |to: &'static str, label: &'static str| ModalKind::JobAction { id: id.clone(), to, label, message: String::new(), refund: false };
+        if can_write && self.jb.busy {
+            ui.spinner();
+            ui.add_space(12.0);
+        } else if can_write {
+            theme::tools(ui, |ui| {
+                match j.status.as_str() {
+                    "REQUESTED" | "SCHEDULED" => {
+                        if theme::primary(ui, format!("{}  Start", icon::PLAY)).clicked() {
                             open = Some(action("start", "Start"));
                         }
-                        if j.status == "AWAITING_CLIENT" && theme::primary(ui, format!("{}  Resume", icon::PLAY)).clicked() {
+                    }
+                    "AWAITING_CLIENT" => {
+                        if theme::primary(ui, format!("{}  Resume", icon::PLAY)).clicked() {
                             open = Some(action("resume", "Resume"));
-                        }
-                        if theme::button(ui, format!("{}  {}", icon::CALENDAR, if j.scheduled_start.is_some() { "Reschedule" } else { "Schedule" })).clicked() {
-                            open = Some(ModalKind::JobSchedule { id: id.clone(), start: local(&j.scheduled_start), end: local(&j.scheduled_end), note: String::new() });
-                        }
-                        if theme::danger(ui, "Cancel").clicked() {
-                            open = Some(action("cancel", "Cancel the job"));
                         }
                     }
                     "IN_PROGRESS" => {
                         if theme::primary(ui, format!("{}  Complete", icon::CHECK)).clicked() {
                             open = Some(action("complete", "Complete"));
                         }
-                        if theme::button(ui, format!("{}  Wait for client", icon::PAUSE)).clicked() {
+                        if theme::tool(ui, icon::PAUSE, "Wait for client").clicked() {
                             open = Some(action("pause", "Wait for the client"));
-                        }
-                        if theme::danger(ui, "Couldn't be done").clicked() {
-                            open = Some(action("fail", "Mark as failed"));
-                        }
-                    }
-                    "AWAITING_PAYMENT" => {
-                        if theme::danger(ui, "Cancel").clicked() {
-                            open = Some(action("cancel", "Cancel the job"));
                         }
                     }
                     _ => {}
-                });
+                }
+                if matches!(j.status.as_str(), "REQUESTED" | "SCHEDULED" | "AWAITING_CLIENT")
+                    && theme::tool(ui, icon::CALENDAR, if j.scheduled_start.is_some() { "Reschedule" } else { "Schedule" }).clicked()
+                {
+                    open = Some(ModalKind::JobSchedule { id: id.clone(), start: local(&j.scheduled_start), end: local(&j.scheduled_end), note: String::new() });
+                }
                 if OPEN.contains(&j.status.as_str()) {
-                    ui.horizontal_wrapped(|ui| {
-                        if theme::button(ui, format!("{}  Assign", icon::USER_PLUS)).clicked() {
-                            open = Some(ModalKind::JobAssign { id: id.clone(), assigned: j.assigned_to.as_ref().map(|a| a.id.clone()), technician: j.technician.clone().unwrap_or_default() });
-                        }
-                        if theme::button(ui, format!("{}  Log time", icon::CLOCK)).clicked() {
-                            open = Some(ModalKind::JobTime { id: id.clone(), minutes: String::new() });
-                        }
-                        if theme::button(ui, format!("{}  Post update", icon::CHAT_TEXT)).clicked() {
-                            open = Some(ModalKind::JobUpdate { id: id.clone(), message: String::new(), internal: false });
-                        }
-                    });
+                    if theme::tool(ui, icon::USER_PLUS, "Assign").clicked() {
+                        open = Some(ModalKind::JobAssign { id: id.clone(), assigned: j.assigned_to.as_ref().map(|a| a.id.clone()), technician: j.technician.clone().unwrap_or_default() });
+                    }
+                    if theme::tool(ui, icon::CLOCK, "Log time").clicked() {
+                        open = Some(ModalKind::JobTime { id: id.clone(), minutes: String::new() });
+                    }
+                    if theme::tool(ui, icon::CHAT_TEXT, "Post update").clicked() {
+                        open = Some(ModalKind::JobUpdate { id: id.clone(), message: String::new(), internal: false });
+                    }
                 }
-                if let Some(kind) = open {
-                    self.modal = Some(Modal { kind, busy: false, error: None });
+            });
+        }
+
+        theme::panel_card(ui, "Overview", |_| {}, |ui| {
+            theme::kv_with(ui, "Client", |ui| {
+                crate::art::flagged(ui, j.client.country.as_deref(), |ui| drop(ui.add(egui::Label::new(&j.client.name).truncate()).on_hover_text(&j.client.email)));
+            });
+            theme::kv(ui, "Service", [Some(j.service.name.clone()), j.service.label.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · "));
+            theme::kv(ui, "Data center", j.data_center.as_ref().map(|d| d.name.clone()).unwrap_or_default());
+            theme::kv(ui, "Requested", when(&j.created_at));
+        });
+        theme::panel_card(ui, "Work", |_| {}, |ui| {
+            theme::kv(ui, "Scheduled", [local(&j.scheduled_start), local(&j.scheduled_end)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" – "));
+            theme::kv(ui, "Responsible", j.assigned_to.as_ref().map(|a| a.name.clone()).unwrap_or_default());
+            theme::kv(ui, "Technician", j.technician.clone().unwrap_or_default());
+            theme::kv(ui, "Time used", format!("{} min", j.minutes_used));
+            let yes_no = |b: bool| if b { RichText::new("Yes").color(p.warning) } else { RichText::new("No").color(p.muted) };
+            theme::kv(ui, "Power off allowed", yes_no(j.power_off_allowed));
+            theme::kv(ui, "Data loss accepted", yes_no(j.data_loss_accepted));
+        });
+        theme::panel_card(ui, "What the client asked", |_| {}, |ui| {
+            theme::card_text(ui, |ui| {
+                ui.label(if j.details.is_empty() { "—" } else { &j.details });
+                if let Some(pref) = j.preference.as_ref().filter(|p| !p.is_empty()) {
+                    theme::small(ui, format!("Preferred time: {pref}"));
                 }
-            }
+            });
+        });
+        if let Some(summary) = j.summary.as_ref().filter(|s| !s.is_empty()) {
+            theme::panel_card(ui, "Summary", |_| {}, |ui| theme::card_text(ui, |ui| drop(ui.label(summary))));
         }
 
         theme::section(ui, "Timeline");
@@ -348,8 +327,25 @@ impl Session {
             });
             ui.add_space(4.0);
         }
-        ui.add_space(6.0);
-        ui.hyperlink_to(format!("{}  Open in the panel", icon::ARROW_SQUARE_OUT), self.admin_url(&format!("remote-hands/{}", j.id)));
+        ui.add_space(10.0);
+        if can_write && !self.jb.busy {
+            let cancel = matches!(j.status.as_str(), "REQUESTED" | "SCHEDULED" | "AWAITING_CLIENT" | "AWAITING_PAYMENT");
+            let fail = j.status == "IN_PROGRESS";
+            if cancel || fail {
+                theme::danger_zone(ui, |ui| {
+                    if fail && theme::danger_row(ui, "Couldn't be done", "Marks the job as failed", "Mark failed") {
+                        open = Some(action("fail", "Mark as failed"));
+                    }
+                    if cancel && theme::danger_row(ui, "Cancel", "Cancels the job for the client", "Cancel job") {
+                        open = Some(action("cancel", "Cancel the job"));
+                    }
+                });
+            }
+        }
+        if let Some(kind) = open {
+            self.modal = Some(Modal { kind, busy: false, error: None });
+        }
+        theme::panel_footer(ui, self.admin_url(&format!("remote-hands/{}", j.id)));
     }
 
     // --- Forms --------------------------------------------------------------------------------

@@ -49,22 +49,37 @@ fn unit(value: f64, unit: &str) -> String {
     }
 }
 
-/// A small line chart of each series, with its latest value.
-fn sparkline(ui: &mut egui::Ui, chart: &api::UsageChart) {
+/// A usage tile: what it measures, its latest value, and a small chart of every series.
+fn tile(ui: &mut egui::Ui, chart: &api::UsageChart, width: f32) {
     let p = pal(ui);
     let colors = [theme::BRAND, p.success, p.warning];
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(&chart.title).size(12.0).color(p.muted));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            for (i, s) in chart.series.iter().enumerate().rev() {
-                if let Some(v) = s.values.iter().rev().find(|v| v.is_finite()) {
-                    ui.label(RichText::new(format!("{} {}", s.label, unit(*v, &chart.unit))).size(11.0).color(colors[i % colors.len()]));
-                }
-            }
-        });
-    });
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
-    ui.painter().rect_filled(rect, 6, p.raised);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 78.0), Sense::hover());
+    if let (Some(first), Some(last)) = (chart.labels.first(), chart.labels.last()) {
+        resp.on_hover_text(format!("{first} – {last}"));
+    }
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, 8, p.side);
+    painter.rect_stroke(rect, 8, Stroke::new(1.0, p.line_soft), egui::StrokeKind::Inside);
+    let inner = rect.shrink(8.0);
+    painter.text(inner.left_top(), Align2::LEFT_TOP, &chart.title, FontId::proportional(11.5), p.muted);
+    let latest = |s: &api::UsageSeries| s.values.iter().rev().find(|v| v.is_finite()).copied();
+    if let Some(v) = chart.series.first().and_then(latest) {
+        painter.text(inner.left_top() + vec2(0.0, 15.0), Align2::LEFT_TOP, unit(v, &chart.unit), FontId::new(15.0, egui::FontFamily::Name(theme::BOLD.into())), p.ink);
+    }
+    // The other series, named in their colours, at the top right.
+    let mut x = inner.right();
+    for (i, s) in chart.series.iter().enumerate().rev() {
+        if chart.series.len() < 2 {
+            break;
+        }
+        if let Some(v) = latest(s) {
+            let g = painter.layout_no_wrap(format!("{} {}", s.label, unit(v, &chart.unit)), FontId::proportional(10.5), colors[i % colors.len()]);
+            x -= g.size().x;
+            painter.galley(egui::pos2(x, inner.top()), g, colors[i % colors.len()]);
+            x -= 8.0;
+        }
+    }
+    let plot = egui::Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - 24.0), inner.max);
     let max = chart.series.iter().flat_map(|s| s.values.iter()).cloned().filter(|v| v.is_finite()).fold(0.0_f64, f64::max).max(1e-9);
     for (i, s) in chart.series.iter().enumerate() {
         let n = s.values.len();
@@ -76,15 +91,12 @@ fn sparkline(ui: &mut egui::Ui, chart: &api::UsageChart) {
             .iter()
             .enumerate()
             .map(|(k, v)| {
-                let x = rect.left() + 4.0 + (rect.width() - 8.0) * k as f32 / (n - 1) as f32;
-                let y = rect.bottom() - 4.0 - (rect.height() - 8.0) * (v.max(0.0) / max) as f32;
+                let x = plot.left() + plot.width() * k as f32 / (n - 1) as f32;
+                let y = plot.bottom() - plot.height() * (v.max(0.0) / max) as f32;
                 egui::pos2(x, y)
             })
             .collect();
-        ui.painter().add(egui::Shape::line(points, Stroke::new(1.5, colors[i % colors.len()])));
-    }
-    if let Some(last) = chart.labels.last() {
-        ui.painter().text(rect.right_bottom() - vec2(4.0, 2.0), Align2::RIGHT_BOTTOM, last, FontId::proportional(10.0), p.muted);
+        painter.add(egui::Shape::line(points, Stroke::new(1.5, colors[i % colors.len()])));
     }
 }
 
@@ -113,79 +125,166 @@ impl Session {
     }
 
     /// The live status block and server tools in a service's detail panel.
-    pub(super) fn service_tools(&mut self, ui: &mut egui::Ui, s: &Service) {
-        let p = pal(ui);
-        if s.status == "ACTIVE" && s.module.is_some() {
-            self.live_tick(s);
-            ui.horizontal(|ui| {
-                theme::section(ui, "Live");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.tl.usage_loading {
-                        ui.spinner();
-                    } else if ui.add(egui::Button::new(RichText::new(format!("{}  Refresh", icon::ARROWS_CLOCKWISE)).size(12.0).color(p.muted)).frame(false)).on_hover_text("Ask the server again").clicked() {
-                        self.tl.usage_at = None;
-                        let (api, id) = (self.api.clone(), s.id.clone());
-                        self.jobs.run(move || Msg::ServiceSaved(api.post(&format!("/services/{id}/sync"), json!({})), Some("refreshed from its server")));
-                    }
-                });
-            });
-            match &self.tl.usage {
-                Some(u) if self.tl.usage_for.as_deref() == Some(&s.id) => {
-                    if let Some(e) = &u.error {
-                        theme::small(ui, e);
-                    }
-                    if !u.facts.is_empty() {
-                        egui::Grid::new("live-facts").num_columns(2).spacing(vec2(24.0, 8.0)).show(ui, |ui| {
-                            for (i, f) in u.facts.iter().enumerate() {
-                                theme::field(ui, &f.label, f.value.clone());
-                                if i % 2 == 1 {
-                                    ui.end_row();
-                                }
-                            }
-                        });
-                    }
-                    for chart in u.charts.iter().take(3) {
-                        sparkline(ui, chart);
-                    }
-                    if let Some(note) = &u.note {
-                        theme::small(ui, note);
-                    }
-                }
-                _ if self.tl.usage_loading => drop(theme::small(ui, "Asking the server…")),
-                _ => {}
-            }
-        }
-        if !self.can("services:write") || s.module.is_none() {
-            return;
-        }
-        theme::section(ui, "Server");
-        if self.tl.busy {
+    /// The everyday actions on a service, in one row: power, console and control panel.
+    pub(super) fn service_actions(&mut self, ui: &mut egui::Ui, s: &Service) {
+        if self.service_busy || self.tl.busy {
             ui.horizontal(|ui| {
                 ui.spinner();
                 theme::muted(ui, "Waiting for the server…");
             });
+            ui.add_space(12.0);
+            return;
+        }
+        if s.status == "SUSPENDED" {
+            theme::tools(ui, |ui| {
+                if theme::primary(ui, format!("{}  Unsuspend", icon::PLAY)).clicked() {
+                    self.confirm(format!("Unsuspend {}?", s.title()), "It's turned back on at its server, and billing treats it as active again.", "Unsuspend", false, Action::Unsuspend(s.id.clone()));
+                }
+            });
+            return;
+        }
+        if s.status != "ACTIVE" || s.module.is_none() {
+            return;
+        }
+        theme::tools(ui, |ui| {
+            for (action, label) in s.power_actions() {
+                let glyph = match *action {
+                    "start" => icon::PLAY,
+                    "restart" => icon::ARROW_CLOCKWISE,
+                    "stop" => icon::STOP,
+                    _ => icon::POWER,
+                };
+                if theme::tool(ui, glyph, label).clicked() {
+                    self.confirm(
+                        format!("{label} {}?", s.title()),
+                        format!("This sends {} to the server for {}.", label.to_lowercase(), s.client.name),
+                        label,
+                        *action != "start",
+                        Action::Power { id: s.id.clone(), action },
+                    );
+                }
+            }
+            if theme::tool(ui, icon::TERMINAL_WINDOW, "Console").on_hover_text("Opens in your browser").clicked() {
+                self.service_call(format!("/services/{}/console", s.id), json!({}), Msg::OpenUrl);
+            }
+            if theme::tool(ui, icon::SIGN_IN, "Control panel").on_hover_text("Signs you in, in your browser").clicked() {
+                self.service_call(format!("/services/{}/panel-login", s.id), json!({}), Msg::OpenUrl);
+            }
+        });
+    }
+
+    /// Live usage from the server, as tiles with small charts, while the service is open.
+    pub(super) fn live_card(&mut self, ui: &mut egui::Ui, s: &Service) {
+        if s.status != "ACTIVE" || s.module.is_none() {
+            return;
+        }
+        self.live_tick(s);
+        let p = pal(ui);
+        let mut refresh = false;
+        let loading = self.tl.usage_loading;
+        let usage = self.tl.usage.clone().filter(|_| self.tl.usage_for.as_deref() == Some(&s.id));
+        theme::panel_card(
+            ui,
+            "Live",
+            |ui| {
+                if loading {
+                    ui.spinner();
+                } else {
+                    refresh = ui.add(egui::Button::new(RichText::new(icon::ARROWS_CLOCKWISE).color(p.muted)).frame(false)).on_hover_text("Ask the server again").clicked();
+                }
+            },
+            |ui| match &usage {
+                Some(u) => {
+                    ui.add_space(4.0);
+                    if let Some(e) = &u.error {
+                        ui.label(RichText::new(format!("{}  {e}", icon::PLUG)).size(12.0).color(p.muted));
+                        ui.add_space(6.0);
+                    }
+                    let charts: Vec<_> = u.charts.iter().take(4).collect();
+                    for pair in charts.chunks(2) {
+                        let w = if pair.len() == 2 { (ui.available_width() - 8.0) / 2.0 } else { ui.available_width() };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            for chart in pair {
+                                tile(ui, chart, w);
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                    for f in &u.facts {
+                        theme::kv(ui, &f.label, f.value.clone());
+                    }
+                    if let Some(note) = &u.note {
+                        ui.add_space(4.0);
+                        theme::small(ui, note);
+                    }
+                    ui.add_space(2.0);
+                }
+                None => {
+                    ui.add_space(4.0);
+                    theme::small(ui, if loading { "Asking the server…" } else { "Not loaded yet." });
+                    ui.add_space(6.0);
+                }
+            },
+        );
+        if refresh {
+            self.tl.usage_at = None;
+            let (api, id) = (self.api.clone(), s.id.clone());
+            self.jobs.run(move || Msg::ServiceSaved(api.post(&format!("/services/{id}/sync"), json!({})), Some("refreshed from its server")));
+        }
+    }
+
+    /// The service's IP addresses, each with a copy button, and reverse DNS.
+    pub(super) fn network_card(&mut self, ui: &mut egui::Ui, s: &Service) {
+        let all: Vec<String> = s.ip.iter().cloned().chain(s.additional_ips.iter().cloned()).filter(|ip| !ip.is_empty()).collect();
+        if all.is_empty() {
+            return;
+        }
+        let ips: Vec<String> = all.iter().filter(|ip| !ip.contains('/')).cloned().collect();
+        let can_rdns = self.can("services:write") && s.status == "ACTIVE" && s.module.is_some() && !ips.is_empty();
+        let mut rdns = false;
+        let mut copied = false;
+        theme::panel_card(
+            ui,
+            "Network",
+            |ui| {
+                if can_rdns {
+                    rdns = theme::card_link(ui, "Reverse DNS");
+                }
+            },
+            |ui| {
+                for ip in &all {
+                    copied |= theme::copy_row(ui, ip);
+                }
+            },
+        );
+        if copied {
+            self.done("Copied");
+        }
+        if rdns {
+            self.modal = Some(Modal { kind: ModalKind::Rdns { id: s.id.clone(), ip: ips[0].clone(), ips, ptr: String::new() }, busy: false, error: None });
+        }
+    }
+
+    /// Suspend, reinstall and terminate, apart from everything else.
+    pub(super) fn service_danger(&mut self, ui: &mut egui::Ui, s: &Service) {
+        let suspend = s.status == "ACTIVE";
+        let reinstall = s.status == "ACTIVE" && s.module.is_some();
+        let terminate = s.module.is_some() && s.status != "TERMINATED" && s.status != "CANCELLED";
+        if !(suspend || reinstall || terminate) || self.service_busy || self.tl.busy {
             return;
         }
         let mut open: Option<ModalKind> = None;
-        ui.horizontal_wrapped(|ui| {
-            if s.status == "ACTIVE" {
-                if theme::button(ui, format!("{}  Console", icon::TERMINAL_WINDOW)).on_hover_text("Opens in your browser").clicked() {
-                    self.service_call(format!("/services/{}/console", s.id), json!({}), Msg::OpenUrl);
-                }
-                if theme::button(ui, format!("{}  Control panel", icon::SIGN_IN)).on_hover_text("Signs you in, in your browser").clicked() {
-                    self.service_call(format!("/services/{}/panel-login", s.id), json!({}), Msg::OpenUrl);
-                }
-                let ips: Vec<String> = s.ip.iter().cloned().chain(s.additional_ips.iter().cloned()).filter(|ip| !ip.contains('/')).collect();
-                if !ips.is_empty() && theme::button(ui, format!("{}  Reverse DNS", icon::GLOBE)).clicked() {
-                    open = Some(ModalKind::Rdns { id: s.id.clone(), ip: ips[0].clone(), ips, ptr: String::new() });
-                }
-                if theme::danger(ui, format!("{}  Reinstall", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
-                    let (api, id) = (self.api.clone(), s.id.clone());
-                    self.jobs.run(move || Msg::OsList(api.get(&format!("/services/{id}/operating-systems"), &[])));
-                    open = Some(ModalKind::Reinstall { id: s.id.clone(), name: s.title(), os: None, os_id: String::new(), hostname: s.label.clone().unwrap_or_default(), typed: String::new() });
-                }
+        theme::danger_zone(ui, |ui| {
+            if suspend && theme::danger_row(ui, "Suspend", "Turns it off until it's unsuspended", "Suspend") {
+                open = Some(ModalKind::Suspend { id: s.id.clone(), name: s.title(), reason: String::new() });
             }
-            if s.status != "TERMINATED" && s.status != "CANCELLED" && theme::danger(ui, format!("{}  Terminate", icon::SKULL)).clicked() {
+            if reinstall && theme::danger_row(ui, "Reinstall", "Erases the server and installs a fresh OS", "Reinstall") {
+                let (api, id) = (self.api.clone(), s.id.clone());
+                self.jobs.run(move || Msg::OsList(api.get(&format!("/services/{id}/operating-systems"), &[])));
+                open = Some(ModalKind::Reinstall { id: s.id.clone(), name: s.title(), os: None, os_id: String::new(), hostname: s.label.clone().unwrap_or_default(), typed: String::new() });
+            }
+            if terminate && theme::danger_row(ui, "Terminate", "Removes it from its server for good", "Terminate") {
                 open = Some(ModalKind::Terminate { id: s.id.clone(), name: s.title(), typed: String::new() });
             }
         });
@@ -199,16 +298,16 @@ impl Session {
     /// Credit, address and email buttons on a client.
     pub(super) fn client_tools(&mut self, ui: &mut egui::Ui, c: &Client) {
         let mut open: Option<ModalKind> = None;
-        ui.horizontal_wrapped(|ui| {
-            if self.can("invoices:write") && theme::button(ui, format!("{}  Credit", icon::COINS)).clicked() {
+        theme::tools(ui, |ui| {
+            if self.can("invoices:write") && theme::tool(ui, icon::COINS, "Credit").clicked() {
                 open = Some(ModalKind::Credit { client_id: c.id.clone(), name: c.name(), amount: String::new(), description: String::new() });
             }
             if self.can("clients:write") {
-                if theme::button(ui, format!("{}  Address", icon::PENCIL_SIMPLE)).clicked() {
+                if theme::tool(ui, icon::MAP_PIN, "Address").clicked() {
                     open = Some(ModalKind::Address { client_id: c.id.clone(), name: c.name(), address: c.address.clone().unwrap_or_default(), country: c.country.clone().unwrap_or_default() });
                 }
                 // A new sign-in email needs "confirm it's you", which only the panel can ask.
-                if theme::button(ui, format!("{}  Email", icon::ENVELOPE_SIMPLE)).on_hover_text("Changed in the panel, which asks you to confirm it's you").clicked() {
+                if theme::tool(ui, icon::ENVELOPE_SIMPLE, "Email").on_hover_text("Changed in the panel, which asks you to confirm it's you").clicked() {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(self.admin_url(&format!("clients/{}/profile", c.id))));
                 }
             }
@@ -222,16 +321,22 @@ impl Session {
 
     /// Reminder and refund buttons on an invoice.
     pub(super) fn invoice_tools(&mut self, ui: &mut egui::Ui, inv: &Invoice) {
-        if !self.can("invoices:write") {
-            return;
-        }
         let mut open: Option<ModalKind> = None;
-        ui.horizontal_wrapped(|ui| {
-            if matches!(inv.status.as_str(), "UNPAID" | "COLLECTIONS") && theme::button(ui, format!("{}  Send reminder", icon::ENVELOPE)).clicked() {
+        theme::tools(ui, |ui| {
+            if matches!(inv.status.as_str(), "UNPAID" | "COLLECTIONS") && inv.balance_due > 0 && theme::primary(ui, format!("{}  Record payment", icon::CURRENCY_DOLLAR)).clicked() {
+                open = Some(ModalKind::Payment {
+                    amount: format!("{}.{:02}", inv.balance_due / 100, inv.balance_due % 100),
+                    invoice: inv.clone(),
+                    method: "Bank transfer".into(),
+                    reference: String::new(),
+                    fee: String::new(),
+                });
+            }
+            if matches!(inv.status.as_str(), "UNPAID" | "COLLECTIONS") && theme::tool(ui, icon::ENVELOPE, "Send reminder").clicked() {
                 let (api, id) = (self.api.clone(), inv.id.clone());
                 self.jobs.run(move || Msg::Reminded(api.post(&format!("/invoices/{id}/remind"), json!({}))));
             }
-            if inv.payments.iter().any(|p| p.amount > 0) && theme::button(ui, format!("{}  Refund", icon::ARROW_U_UP_LEFT)).clicked() {
+            if inv.payments.iter().any(|p| p.amount > 0) && theme::tool(ui, icon::ARROW_U_UP_LEFT, "Refund").clicked() {
                 let (api, id) = (self.api.clone(), inv.id.clone());
                 self.jobs.run(move || Msg::Refundable(api.get(&format!("/invoices/{id}/refundable"), &[])));
                 open = Some(ModalKind::Refund {

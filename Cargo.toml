@@ -28,5 +28,6 @@ lto = true
 codegen-units = 1
 
 [build-dependencies]
+resvg = { version = "0.51.0", default-features = false }
 winresource = "0.1.34"
 

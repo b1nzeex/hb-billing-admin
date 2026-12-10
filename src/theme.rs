@@ -309,6 +309,16 @@ pub enum Cell {
     Two(String, String),
     Status(String),
     Pill(String, Tone),
+    /// A picture before text: a flag before a name, or an OS logo before a two-line service.
+    /// One line when the second is empty.
+    Rich(Lead, String, String),
+}
+
+pub enum Lead {
+    /// A two-letter country code.
+    Flag(Option<String>),
+    /// An operating system's name.
+    Os(Option<String>),
 }
 
 /// Column widths as shares of the row's width.
@@ -343,7 +353,7 @@ pub fn header_row(ui: &mut Ui, cols: &Columns, labels: &[&str]) {
 /// A clickable list row; returns its response (check `.clicked()`).
 pub fn row(ui: &mut Ui, cols: &Columns, cells: Vec<Cell>, selected: bool, last: bool) -> Response {
     let p = pal(ui);
-    let two_line = cells.iter().any(|c| matches!(c, Cell::Two(..)));
+    let two_line = cells.iter().any(|c| matches!(c, Cell::Two(..)) || matches!(c, Cell::Rich(_, _, b) if !b.is_empty()));
     let height = if two_line { 52.0 } else { 40.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -378,6 +388,28 @@ pub fn row(ui: &mut Ui, cols: &Columns, cells: Vec<Cell>, selected: bool, last: 
             }
             Cell::Status(s) => {
                 status_pill(&mut child, &s);
+            }
+            Cell::Rich(lead, a, b) => {
+                match &lead {
+                    Lead::Flag(code) => {
+                        child.spacing_mut().item_spacing.x = 7.0;
+                        crate::art::flag(&mut child, code.as_deref());
+                    }
+                    Lead::Os(os) => {
+                        child.spacing_mut().item_spacing.x = 10.0;
+                        crate::art::os_icon(&mut child, os.as_deref(), 28.0);
+                    }
+                }
+                if b.is_empty() {
+                    child.add(egui::Label::new(RichText::new(a).color(p.ink)).truncate());
+                } else {
+                    child.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.add_space((r.height() - 36.0) / 2.0);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.add(egui::Label::new(bold(a).color(p.ink)).truncate());
+                        ui.add(egui::Label::new(RichText::new(b).size(12.0).color(p.muted)).truncate());
+                    });
+                }
             }
             Cell::Pill(t, tone) => {
                 pill(&mut child, &t, tone);
@@ -450,4 +482,248 @@ pub fn section(ui: &mut Ui, text: &str) {
     ui.add_space(6.0);
     let c = pal(ui).muted;
     ui.label(bold(text.to_uppercase()).size(11.0).color(c));
+}
+
+// --- Detail panels ------------------------------------------------------------------------
+// Every panel on the right is built from these: a head, a status line, cards of label/value
+// rows, and a danger zone, so they all look alike.
+
+/// The top of a detail panel: a picture (an OS logo, an avatar, an icon tile), the title with
+/// a line under it, and a close button. True when closed.
+pub fn panel_head(ui: &mut Ui, lead: impl FnOnce(&mut Ui), title: &str, sub: &str) -> bool {
+    let p = pal(ui);
+    let mut closed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        lead(ui);
+        let w = (ui.available_width() - 34.0).max(60.0);
+        ui.allocate_ui_with_layout(vec2(w, 40.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add_space(if sub.is_empty() { 9.0 } else { 1.0 });
+            ui.add(egui::Label::new(bold(title).size(17.0).color(p.ink)).truncate());
+            if !sub.is_empty() {
+                ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(p.muted)).truncate());
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            let close = egui::Button::new(RichText::new(icon::X).size(16.0).color(p.muted)).frame(false);
+            if ui.add(close).on_hover_text("Close").clicked() {
+                closed = true;
+            }
+        });
+    });
+    ui.add_space(10.0);
+    closed
+}
+
+/// A rounded square with an icon, for panels with no picture of their own.
+pub fn icon_tile(ui: &mut Ui, glyph: &str, tone: Tone, size: f32) -> Response {
+    let c = tone.color(pal(ui));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    ui.painter().rect_filled(rect, (size * 0.22) as u8, c.gamma_multiply(0.16));
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(size * 0.5), c);
+    resp
+}
+
+/// The status line under a panel's head: tags on the left, buttons (`right`) on the right.
+pub fn panel_status(ui: &mut Ui, tags: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        tags(ui);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+    });
+    ui.add_space(10.0);
+}
+
+/// A compact button with an icon, used for everyday actions in panels.
+pub fn tool(ui: &mut Ui, glyph: &str, label: &str) -> Response {
+    let p = pal(ui);
+    let b = egui::Button::new(RichText::new(format!("{glyph}  {label}")).size(13.0).color(p.ink)).fill(p.raised).stroke(Stroke::new(1.0, p.line)).corner_radius(8).min_size(vec2(0.0, 30.0));
+    ui.add(b)
+}
+
+/// A row of tool buttons that wraps when the panel is narrow.
+pub fn tools(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        add(ui);
+    });
+    ui.add_space(12.0);
+}
+
+/// A small text link for a card's heading.
+pub fn card_link(ui: &mut Ui, text: &str) -> bool {
+    let c = pal(ui).brand_strong;
+    ui.add(egui::Button::new(RichText::new(text).size(12.0).color(c)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// A card in a detail panel: a small heading, whatever `right` adds beside it, and rows.
+pub fn panel_card<R>(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui), add: impl FnOnce(&mut Ui) -> R) -> R {
+    panel_card_in(ui, title, None, right, add)
+}
+
+fn panel_card_in<R>(ui: &mut Ui, title: &str, tone: Option<Color32>, right: impl FnOnce(&mut Ui), add: impl FnOnce(&mut Ui) -> R) -> R {
+    let p = pal(ui);
+    let (border, heading) = match tone {
+        Some(c) => (c.gamma_multiply(0.35), c),
+        None => (p.line, p.muted),
+    };
+    let r = Frame::new()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(10)
+        .inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 6 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_min_height(22.0);
+                ui.label(bold(title.to_uppercase()).size(11.0).color(heading));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+            });
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui)
+        })
+        .inner;
+    ui.add_space(10.0);
+    r
+}
+
+/// Height of a row in a panel card.
+const KV: f32 = 30.0;
+
+/// A label on the left and a value on the right, in a panel card.
+pub fn kv(ui: &mut Ui, label: &str, value: impl Into<RichText>) {
+    let value = value.into();
+    let value = if value.text().is_empty() { RichText::new("—").color(pal(ui).muted) } else { value };
+    kv_with(ui, label, |ui| {
+        ui.add(egui::Label::new(value).truncate());
+    });
+}
+
+/// A label on the left; `value` lays out right to left from the row's right edge.
+pub fn kv_with<R>(ui: &mut Ui, label: &str, value: impl FnOnce(&mut Ui) -> R) -> R {
+    let p = pal(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), KV), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.line_soft));
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(13.0), p.muted);
+    let label_w = galley.size().x.min(rect.width() * 0.5);
+    ui.painter().with_clip_rect(rect).galley(egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, p.muted);
+    let value_rect = egui::Rect::from_min_max(egui::pos2(rect.left() + label_w + 12.0, rect.top()), rect.max);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(value_rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    child.spacing_mut().item_spacing.x = 6.0;
+    value(&mut child)
+}
+
+/// A value to copy (an IP address, a reference): the text on the left, a copy button on the
+/// right. True when copied.
+pub fn copy_row(ui: &mut Ui, text: &str) -> bool {
+    let p = pal(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), KV), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.line_soft));
+    ui.painter().with_clip_rect(rect).text(egui::pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, text, FontId::monospace(13.0), p.ink);
+    let button = egui::Rect::from_center_size(egui::pos2(rect.right() - 11.0, rect.center().y), vec2(22.0, 22.0));
+    let copy = egui::Button::new(RichText::new(icon::COPY).color(p.muted)).frame(false);
+    if ui.put(button, copy).on_hover_text("Copy").clicked() {
+        ui.ctx().copy_text(text.to_string());
+        return true;
+    }
+    false
+}
+
+/// Free text (a note, a list) inside a panel card, under a hairline like the rows.
+pub fn card_text(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let p = pal(ui);
+    let top = ui.cursor().top();
+    ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0, p.line_soft));
+    ui.add_space(6.0);
+    ui.spacing_mut().item_spacing.y = 4.0;
+    add(ui);
+    ui.add_space(4.0);
+}
+
+/// The card at the bottom of a panel that holds what can't be undone.
+pub fn danger_zone(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let c = pal(ui).danger;
+    panel_card_in(ui, "Danger zone", Some(c), |_| {}, add);
+}
+
+/// One thing in the danger zone: what it is, what it does, and its button. True when clicked.
+pub fn danger_row(ui: &mut Ui, title: &str, about: &str, button: &str) -> bool {
+    let p = pal(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.danger.gamma_multiply(0.18)));
+    let b = egui::Button::new(RichText::new(button).size(12.0).color(p.danger)).fill(p.danger.gamma_multiply(0.1)).stroke(Stroke::new(1.0, p.danger.gamma_multiply(0.5))).corner_radius(8);
+    let galley = ui.painter().layout_no_wrap(button.to_string(), FontId::proportional(12.0), p.danger);
+    let bw = galley.size().x + 20.0;
+    let brect = egui::Rect::from_min_size(egui::pos2(rect.right() - bw, rect.center().y - 13.0), vec2(bw, 26.0));
+    let text = egui::Rect::from_min_max(rect.min, egui::pos2(brect.left() - 10.0, rect.bottom()));
+    let painter = ui.painter().with_clip_rect(text);
+    painter.text(egui::pos2(text.left(), rect.center().y - 1.0), Align2::LEFT_BOTTOM, title, FontId::proportional(13.0), p.ink);
+    painter.text(egui::pos2(text.left(), rect.center().y + 1.0), Align2::LEFT_TOP, about, FontId::proportional(11.5), p.muted);
+    ui.put(brect, b).clicked()
+}
+
+/// A tinted notice inside a panel (a suspension, a pinned note).
+pub fn notice(ui: &mut Ui, tone: Tone, glyph: &str, heading: &str, body: &str) {
+    let c = tone.color(pal(ui));
+    Frame::new().fill(c.gamma_multiply(0.1)).stroke(Stroke::new(1.0, c.gamma_multiply(0.4))).corner_radius(8).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.label(RichText::new(format!("{glyph}  {heading}")).size(12.0).color(c));
+        if !body.is_empty() {
+            ui.label(body);
+        }
+    });
+    ui.add_space(10.0);
+}
+
+/// The link to the same page in the web panel, at the bottom of every detail panel.
+pub fn panel_footer(ui: &mut Ui, url: String) {
+    ui.add_space(2.0);
+    let c = pal(ui).brand_strong;
+    ui.hyperlink_to(RichText::new(format!("{}  Open in the panel", icon::ARROW_SQUARE_OUT)).size(12.0).color(c), url);
+    ui.add_space(8.0);
+}
+
+/// A clickable row in a panel card's list: an optional picture (painted into its square), a
+/// title with a line under it, and a status tag.
+pub fn list_row(ui: &mut Ui, lead: Option<&dyn Fn(&Ui, egui::Rect)>, title: &str, sub: &str, status: Option<&str>) -> Response {
+    let p = pal(ui);
+    let height = if sub.is_empty() { 34.0 } else { 44.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if sub.is_empty() { title.to_string() } else { format!("{title}\n{sub}") });
+    if resp.hovered() {
+        ui.painter().rect_filled(rect.expand2(vec2(6.0, 0.0)), 6, p.raised);
+    }
+    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.line_soft));
+    let mut text = rect;
+    if let Some(paint) = lead {
+        let square = egui::Rect::from_min_size(egui::pos2(rect.left(), rect.center().y - 12.0), vec2(24.0, 24.0));
+        paint(ui, square);
+        text.min.x = square.right() + 10.0;
+    }
+    if let Some(s) = status {
+        let c = status_tone(s).color(p);
+        let galley = ui.painter().layout_no_wrap(status_label(s), FontId::proportional(12.0), c);
+        let tag = egui::Rect::from_min_size(egui::pos2(rect.right() - galley.size().x - 16.0, rect.center().y - 10.0), vec2(galley.size().x + 16.0, 20.0));
+        ui.painter().rect_filled(tag, 10, c.gamma_multiply(0.16));
+        ui.painter().galley(tag.center() - galley.size() / 2.0, galley, c);
+        text.max.x = tag.left() - 10.0;
+    }
+    let painter = ui.painter().with_clip_rect(text);
+    if sub.is_empty() {
+        painter.text(egui::pos2(text.left(), rect.center().y), Align2::LEFT_CENTER, title, FontId::proportional(13.0), p.ink);
+    } else {
+        painter.text(egui::pos2(text.left(), rect.center().y - 1.0), Align2::LEFT_BOTTOM, title, FontId::proportional(13.0), p.ink);
+        painter.text(egui::pos2(text.left(), rect.center().y + 1.0), Align2::LEFT_TOP, sub, FontId::proportional(11.5), p.muted);
+    }
+    resp
+}
+
+/// A line for when a card's list is empty or still loading.
+pub fn card_empty(ui: &mut Ui, text: &str) {
+    let p = pal(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), KV), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.line_soft));
+    ui.painter().text(egui::pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, text, FontId::proportional(12.5), p.muted);
 }

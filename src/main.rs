@@ -3,6 +3,7 @@
 
 mod api;
 mod app;
+mod art;
 mod desktop;
 mod install;
 mod store;
