@@ -35,6 +35,8 @@ pub struct Settings {
     pub sound: String,
     /// The waiting count on the taskbar icon.
     pub taskbar_badge: bool,
+    /// "Not now" on the offer to install the app on this PC.
+    pub install_offer_dismissed: bool,
 }
 
 impl Default for Settings {
@@ -54,6 +56,7 @@ impl Default for Settings {
             quiet_to: 7,
             sound: "urgent".into(),
             taskbar_badge: true,
+            install_offer_dismissed: false,
         }
     }
 }

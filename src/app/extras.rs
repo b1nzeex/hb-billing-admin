@@ -280,6 +280,7 @@ impl Session {
                 Err(_) => self.staff = Some(Vec::new()),
             },
             Msg::Bulk(summary) if summary.is_empty() => {}
+            Msg::SetUp(r) => self.set_up_done(r),
             other => {
                 if !self.handle_jobs(other) {
                     // Answers for something no longer open.

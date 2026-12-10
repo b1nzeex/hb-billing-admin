@@ -94,6 +94,7 @@ enum Msg {
     OpenInvoice(R<Invoice>),
     OpenOrder(R<Order>),
     Bulk(String),
+    SetUp(Result<prefs::SetUp, String>),
 }
 
 /// Tickets, the cursor for more, and whether "needs a reply" (two lists merged) was cut short.
@@ -158,6 +159,7 @@ enum Action {
     CancelInvoice(String),
     Bulk(bulk::Op, Vec<String>),
     Terminate(String),
+    Uninstall,
 }
 
 #[derive(Clone)]
@@ -627,6 +629,10 @@ struct Session {
     my_departments: Vec<String>,
     /// The notification rules need handing to the watcher again (e.g. departments came in).
     rules_dirty: bool,
+    /// Installing, uninstalling or changing Startup is under way; and whether installing
+    /// also adds it to Startup.
+    setup_busy: bool,
+    install_startup: bool,
     x: extras::State,
     jb: jobs::State,
     tl: tools::State,
@@ -702,6 +708,8 @@ impl Session {
             staff: None,
             my_departments: Vec::new(),
             rules_dirty: true,
+            setup_busy: false,
+            install_startup: true,
             x: Default::default(),
             jb: Default::default(),
             tl: Default::default(),
@@ -926,6 +934,10 @@ impl Session {
                 self.jobs.run(move || Msg::InvoiceSaved(api.post(&format!("/invoices/{id}/cancel"), json!({})), "Invoice cancelled"));
             }
             Action::Bulk(op, ids) => self.run_bulk(op, ids, String::new()),
+            Action::Uninstall => {
+                self.setup_busy = true;
+                self.jobs.run(|| Msg::SetUp(crate::install::uninstall().map(|_| prefs::SetUp::Uninstalled)));
+            }
             Action::Terminate(id) => {
                 self.service_busy = true;
                 self.jobs.run(move || Msg::ServiceSaved(api.post(&format!("/services/{id}/terminate"), json!({ "confirm": true })), Some("terminated")));
@@ -1255,6 +1267,7 @@ impl Session {
             outcome = Outcome::SignOut;
         }
         self.update_banner(ui);
+        self.install_banner(ui, settings);
         self.toast(ui);
 
         match self.tab {

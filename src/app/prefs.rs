@@ -5,8 +5,9 @@ use std::sync::atomic::Ordering;
 
 use eframe::egui::{self, Frame, Margin, RichText, Stroke, vec2};
 
-use super::Session;
+use super::{Action, Msg, Session};
 use crate::desktop::{self, Rules};
+use crate::install;
 use crate::store::{self, Settings};
 use crate::theme::{self, icon, pal};
 
@@ -79,6 +80,9 @@ impl Session {
                         });
                     });
 
+                    theme::section(ui, "This computer");
+                    self.install_section(ui, settings);
+
                     theme::section(ui, "Taskbar and tray");
                     changed |= ui.checkbox(&mut settings.taskbar_badge, "Show how many things are waiting on the taskbar icon").changed();
                     changed |= ui.checkbox(&mut settings.close_to_tray, "Keep running in the tray when the window is closed").changed();
@@ -119,6 +123,129 @@ impl Session {
         watcher.enabled.store(settings.notifications, Ordering::Relaxed);
         if let Ok(mut r) = watcher.rules.lock() {
             *r = Rules::from(settings, &self.my_departments);
+        }
+    }
+}
+
+/// What installing, uninstalling or a Startup change came to.
+#[derive(Debug)]
+pub enum SetUp {
+    Installed(std::path::PathBuf),
+    Startup(bool),
+    Uninstalled,
+}
+
+impl Session {
+    fn install(&mut self) {
+        self.setup_busy = true;
+        let startup = self.install_startup;
+        self.jobs.run(move || Msg::SetUp(install::install(startup).map(SetUp::Installed)));
+    }
+
+    /// Install, Startup and uninstall, in the settings window.
+    fn install_section(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
+        let p = pal(ui);
+        if self.setup_busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                theme::muted(ui, "Working on it…");
+            });
+            return;
+        }
+        let dir = install::dir().map(|d| d.display().to_string()).unwrap_or_default();
+        if install::running_installed() {
+            ui.label(RichText::new(format!("{}  Installed for you, in the Start menu.", icon::CHECK)).color(p.success));
+            theme::small(ui, &dir);
+            let mut startup = install::starts_with_windows();
+            if ui.checkbox(&mut startup, "Start with Windows (in the tray, so notifications come from login)").changed() {
+                self.setup_busy = true;
+                self.jobs.run(move || Msg::SetUp(install::set_start_with_windows(startup).map(|_| SetUp::Startup(startup))));
+            }
+            if theme::danger(ui, "Uninstall").clicked() {
+                self.confirm(
+                    "Uninstall Hosting Bot Admin?",
+                    "It's removed from the Start menu, Startup and this PC, and closes. Your sign-in and settings stay, so installing again picks up where you left off.",
+                    "Uninstall",
+                    true,
+                    Action::Uninstall,
+                );
+                self.prefs_open = false;
+            }
+        } else {
+            if install::is_installed() {
+                theme::muted(ui, "Hosting Bot Admin is installed, but this is a different copy (a download or a build).");
+            } else {
+                theme::muted(ui, "Install it to find it in the Start menu and keep it up to date. No admin rights needed.");
+            }
+            ui.checkbox(&mut self.install_startup, "Start with Windows");
+            ui.horizontal(|ui| {
+                let label = if install::is_installed() { "Install this copy over it" } else { "Install on this PC" };
+                if theme::primary(ui, format!("{}  {label}", icon::DOWNLOAD_SIMPLE)).clicked() {
+                    settings.install_offer_dismissed = true;
+                    store::save_settings(settings);
+                    self.install();
+                }
+                if install::is_installed() && theme::danger(ui, "Uninstall").clicked() {
+                    self.confirm("Uninstall Hosting Bot Admin?", "The installed copy is removed from the Start menu, Startup and this PC.", "Uninstall", true, Action::Uninstall);
+                    self.prefs_open = false;
+                }
+            });
+        }
+    }
+
+    /// The offer to install, until it's taken or put off.
+    pub(super) fn install_banner(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
+        if settings.install_offer_dismissed || install::running_installed() || install::is_installed() {
+            return;
+        }
+        let p = pal(ui);
+        egui::Panel::top("install-offer").frame(Frame::new().fill(p.canvas).inner_margin(Margin { left: 20, right: 20, top: 12, bottom: 0 })).show(ui, |ui| {
+            Frame::new().fill(p.brand.gamma_multiply(0.12)).stroke(Stroke::new(1.0, p.brand.gamma_multiply(0.4))).corner_radius(8).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}  Install Hosting Bot Admin on this PC", icon::DOWNLOAD_SIMPLE)).color(p.brand_strong));
+                    theme::small(ui, "Find it in the Start menu and start it with Windows. No admin rights needed.");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.setup_busy {
+                            ui.spinner();
+                            return;
+                        }
+                        if theme::primary(ui, "Install").clicked() {
+                            settings.install_offer_dismissed = true;
+                            store::save_settings(settings);
+                            self.install();
+                        }
+                        if ui.add(egui::Button::new(RichText::new("Not now").color(p.muted)).frame(false)).on_hover_text("You can install it later from Settings").clicked() {
+                            settings.install_offer_dismissed = true;
+                            store::save_settings(settings);
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    pub(super) fn set_up_done(&mut self, r: Result<SetUp, String>) {
+        self.setup_busy = false;
+        match r {
+            Ok(SetUp::Installed(path)) => {
+                if install::running_installed() {
+                    self.done("Added to the Start menu");
+                } else {
+                    // Carry on from the installed copy; this one steps aside.
+                    match std::process::Command::new(&path).spawn() {
+                        Ok(_) => std::process::exit(0),
+                        Err(e) => self.error = Some(format!("Installed, but couldn't start it: {e}. Open it from the Start menu.")),
+                    }
+                }
+            }
+            Ok(SetUp::Startup(on)) => self.done(if on { "Starts with Windows" } else { "No longer starts with Windows" }),
+            Ok(SetUp::Uninstalled) => {
+                if install::running_installed() {
+                    std::process::exit(0);
+                }
+                self.done("Uninstalled");
+            }
+            Err(e) => self.error = Some(e),
         }
     }
 }
