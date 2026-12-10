@@ -1,6 +1,6 @@
 [package]
 name = "billing-admin"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -30,4 +30,3 @@ codegen-units = 1
 [build-dependencies]
 resvg = { version = "0.51.0", default-features = false }
 winresource = "0.1.34"
-
