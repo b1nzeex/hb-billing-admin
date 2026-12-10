@@ -1,0 +1,30 @@
+[package]
+name = "billing-admin"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+# The OpenGL renderer: much smaller than wgpu, and plenty for this UI. The exe has to fit
+# the panel's 20 MB upload limit for updates.
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links"] }
+egui-phosphor = "0.15.0"
+keyring = "4.2.0"
+raw-window-handle = "0.6"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "rustls", "query", "system-proxy"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tray-icon = "0.28.0"
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.8.1"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_Security"] }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+
+[build-dependencies]
+winresource = "0.1.34"
+
