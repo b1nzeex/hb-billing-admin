@@ -61,7 +61,7 @@ pub fn shortcuts(ctx: &egui::Context) -> Option<Shortcut> {
         if i.key_pressed(egui::Key::F5) {
             return Some(Shortcut::Refresh);
         }
-        let digits = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6];
+        let digits = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9];
         if cmd {
             for (n, k) in digits.iter().enumerate() {
                 if i.key_pressed(*k) {

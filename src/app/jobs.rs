@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::{Modal, ModalKind, Msg, Session, load_more, merge, page_query};
 use crate::api::{JOB_STATUSES, Job, Page, text, when};
-use crate::theme::{self, Cell, Columns, Lead, Tone, icon, pal};
+use crate::theme::{self, Cell, Columns, Key, Lead, Tone, icon, pal};
 
 /// Jobs that still need someone: every status before done.
 const OPEN: [&str; 4] = ["REQUESTED", "SCHEDULED", "IN_PROGRESS", "AWAITING_CLIENT"];
@@ -159,10 +159,17 @@ impl Session {
                 self.load_jobs();
             }
             ui.add_space(10.0);
-            let Some(list) = self.jb.list.clone() else {
-                ui.spinner();
-                return;
-            };
+            let Some(mut list) = self.jb.list.clone() else { return self.waiting_ui(ui) };
+            theme::sort_rows(&mut list, self.ky.jobs, |j, col| match col {
+                0 => Key::Num(j.number.as_i64().unwrap_or(0)),
+                1 => Key::Text(j.task.clone()),
+                2 => Key::Text(j.client.name.clone()),
+                3 => Key::Text(j.data_center.as_ref().map(|d| d.name.clone()).unwrap_or_default()),
+                4 => Key::Text(j.scheduled_start.clone().unwrap_or_default()),
+                _ => Key::Text(j.status.clone()),
+            });
+            let step = super::keys::step(ui.ctx());
+            let scroll = self.ky.scroll;
             if list.is_empty() {
                 return theme::empty(ui, icon::WRENCH, "No jobs here.");
             }
@@ -170,7 +177,7 @@ impl Session {
             let mut picked = None;
             let mut more = false;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                theme::table(ui, &cols, &["Job", "Task", "Client", "Data center", "Scheduled", "Status"], |ui| {
+                theme::table(ui, &cols, &["Job", "Task", "Client", "Data center", "Scheduled", "Status"], Some(&mut self.ky.jobs), |ui| {
                     let n = list.len();
                     for (i, j) in list.iter().enumerate() {
                         let selected = self.jb.job.as_ref().is_some_and(|x| x.id == j.id);
@@ -184,7 +191,11 @@ impl Session {
                             Cell::Muted(local(&j.scheduled_start)),
                             Cell::Pill(status_name(&j.status), tone(&j.status)),
                         ];
-                        if theme::row(ui, &cols, cells, selected, i + 1 == n).clicked() {
+                        let row = theme::row(ui, &cols, cells, selected, i + 1 == n);
+                        if selected && scroll {
+                            row.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if row.clicked() {
                             picked = Some(j.id.clone());
                         }
                     }
@@ -196,6 +207,14 @@ impl Session {
             if more {
                 self.loading_more = true;
                 self.load_jobs_from(self.jb.next.clone());
+            }
+            self.ky.scroll = false;
+            if let Some(d) = step {
+                let current = list.iter().position(|j| self.jb.job.as_ref().is_some_and(|x| x.id == j.id));
+                if let Some(i) = super::keys::moved(list.len(), current, d) {
+                    picked = Some(list[i].id.clone());
+                    self.ky.scroll = true;
+                }
             }
             if let Some(id) = picked {
                 self.open_job(id);

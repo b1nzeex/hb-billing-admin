@@ -101,7 +101,7 @@ impl Session {
                 self.load_badges();
                 true
             }
-            _ => false,
+            other => self.handle_views(other),
         }
     }
 

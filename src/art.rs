@@ -1,4 +1,4 @@
-﻿//! Country flags and operating system logos, rendered from assets/ by build.rs.
+//! Country flags and operating system logos, rendered from assets/ by build.rs.
 
 use eframe::egui::{self, Align2, Color32, ColorImage, FontId, Rect, Response, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2, vec2};
 use std::{
@@ -24,13 +24,13 @@ fn lookup<'a>(table: &'a [(&'a str, usize)], key: &str) -> Option<usize> {
     table.binary_search_by(|(k, _)| (*k).cmp(key)).ok().map(|i| table[i].1)
 }
 
-/// The country's name, from its two-letter code ("US" â†’ "United States").
+/// The country's name, from its two-letter code ("US" → "United States").
 pub fn country_name(code: &str) -> Option<&'static str> {
     let code = code.to_ascii_lowercase();
     COUNTRIES.binary_search_by(|(k, _)| (*k).cmp(code.as_str())).ok().map(|i| COUNTRIES[i].1)
 }
 
-/// The flag for a two-letter country code, 16Ã—12, named on hover. Nothing when the code is
+/// The flag for a two-letter country code, 16×12, named on hover. Nothing when the code is
 /// missing or unknown.
 pub fn flag(ui: &mut Ui, code: Option<&str>) -> Option<Response> {
     let code = code?.trim().to_ascii_lowercase();
@@ -61,7 +61,7 @@ pub fn flagged<R>(ui: &mut Ui, code: Option<&str>, add: impl FnOnce(&mut Ui) -> 
     }
 }
 
-/// Which logo goes with an operating system's name ("Ubuntu 24.04 LTS" â†’ ubuntu).
+/// Which logo goes with an operating system's name ("Ubuntu 24.04 LTS" → ubuntu).
 enum Os {
     Logo(&'static str),
     Windows,

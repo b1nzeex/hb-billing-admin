@@ -341,13 +341,70 @@ fn column_rects(rect: egui::Rect, cols: &Columns) -> Vec<egui::Rect> {
         .collect()
 }
 
-pub fn header_row(ui: &mut Ui, cols: &Columns, labels: &[&str]) {
+/// How a list is sorted: by which column (None: as the panel sent it), and which way.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Sort {
+    pub col: Option<usize>,
+    pub desc: bool,
+}
+
+impl Sort {
+    /// Click a heading: sort by it, then the other way, then back to the panel's order.
+    fn click(&mut self, col: usize) {
+        *self = match (self.col == Some(col), self.desc) {
+            (false, _) => Sort { col: Some(col), desc: false },
+            (true, false) => Sort { col: Some(col), desc: true },
+            (true, true) => Sort::default(),
+        };
+    }
+}
+
+/// A value to sort a list by.
+pub enum Key {
+    Text(String),
+    Num(i64),
+}
+
+/// Sorts `rows` by the chosen column, using `key` for each row's value in it.
+pub fn sort_rows<T>(rows: &mut [T], sort: Sort, key: impl Fn(&T, usize) -> Key) {
+    let Some(col) = sort.col else { return };
+    rows.sort_by(|a, b| {
+        let o = match (key(a, col), key(b, col)) {
+            (Key::Num(x), Key::Num(y)) => x.cmp(&y),
+            (Key::Text(x), Key::Text(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
+            (Key::Num(_), Key::Text(_)) => std::cmp::Ordering::Less,
+            (Key::Text(_), Key::Num(_)) => std::cmp::Ordering::Greater,
+        };
+        if sort.desc { o.reverse() } else { o }
+    });
+}
+
+/// The headings; with `sort`, a heading with a label sorts the list when clicked.
+fn header_row_sort(ui: &mut Ui, cols: &Columns, labels: &[&str], mut sort: Option<&mut Sort>) -> egui::Rect {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
     let p = pal(ui);
-    for (r, label) in column_rects(rect, cols).into_iter().zip(labels) {
-        ui.painter().text(egui::pos2(r.left(), r.center().y), Align2::LEFT_CENTER, *label, FontId::proportional(12.0), p.muted);
+    for (i, (r, label)) in column_rects(rect, cols).into_iter().zip(labels).enumerate() {
+        if label.is_empty() {
+            continue;
+        }
+        let Some(sort) = sort.as_deref_mut() else {
+            ui.painter().text(egui::pos2(r.left(), r.center().y), Align2::LEFT_CENTER, *label, FontId::proportional(12.0), p.muted);
+            continue;
+        };
+        let on = sort.col == Some(i);
+        let arrow = if !on { "" } else if sort.desc { icon::CARET_DOWN } else { icon::CARET_UP };
+        let text = if on { format!("{label} {arrow}") } else { label.to_string() };
+        let galley = ui.painter().layout_no_wrap(text, FontId::proportional(12.0), if on { p.ink } else { p.muted });
+        let hit = egui::Rect::from_min_size(egui::pos2(r.left() - 4.0, rect.top()), vec2(galley.size().x + 8.0, rect.height()));
+        let resp = ui.interact(hit, ui.scope_id().with(("sort", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Sort");
+        let color = if on || resp.hovered() { p.ink } else { p.muted };
+        ui.painter().galley_with_override_text_color(egui::pos2(r.left(), r.center().y - galley.size().y / 2.0), galley, color);
+        if resp.clicked() {
+            sort.click(i);
+        }
     }
     ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, p.line));
+    rect
 }
 
 /// A clickable list row; returns its response (check `.clicked()`).
@@ -428,20 +485,15 @@ pub fn row_check(ui: &mut Ui, row: &Response, checked: bool) -> bool {
 }
 
 /// A header row whose first column is a "select all" tick box. True when it was toggled.
-pub fn header_row_check(ui: &mut Ui, cols: &Columns, labels: &[&str], all: bool) -> bool {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-    let p = pal(ui);
-    for (r, label) in column_rects(rect, cols).into_iter().zip(labels) {
-        ui.painter().text(egui::pos2(r.left(), r.center().y), Align2::LEFT_CENTER, *label, FontId::proportional(12.0), p.muted);
-    }
-    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, p.line));
+pub fn header_row_check(ui: &mut Ui, cols: &Columns, labels: &[&str], all: bool, sort: Option<&mut Sort>) -> bool {
+    let rect = header_row_sort(ui, cols, labels, sort);
     let mut value = all;
     let check = egui::Rect::from_center_size(egui::pos2(rect.left() + ROW_PAD + 9.0, rect.center().y), vec2(18.0, 18.0));
     ui.put(check, egui::Checkbox::without_text(&mut value)).on_hover_text(if all { "Clear" } else { "Select all shown" }).changed()
 }
 
 /// A list of rows inside a card, with a tick-box header for bulk actions.
-pub fn table_check(ui: &mut Ui, cols: &Columns, labels: &[&str], all: bool, rows: impl FnOnce(&mut Ui)) -> bool {
+pub fn table_check(ui: &mut Ui, cols: &Columns, labels: &[&str], all: bool, sort: Option<&mut Sort>, rows: impl FnOnce(&mut Ui)) -> bool {
     let p = pal(ui);
     Frame::new()
         .fill(p.surface)
@@ -450,7 +502,7 @@ pub fn table_check(ui: &mut Ui, cols: &Columns, labels: &[&str], all: bool, rows
         .inner_margin(Margin::symmetric(0, 2))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let toggled = header_row_check(ui, cols, labels, all);
+            let toggled = header_row_check(ui, cols, labels, all, sort);
             rows(ui);
             toggled
         })
@@ -458,11 +510,11 @@ pub fn table_check(ui: &mut Ui, cols: &Columns, labels: &[&str], all: bool, rows
 }
 
 /// A list of rows inside a card, with a header.
-pub fn table(ui: &mut Ui, cols: &Columns, labels: &[&str], rows: impl FnOnce(&mut Ui)) {
+pub fn table(ui: &mut Ui, cols: &Columns, labels: &[&str], sort: Option<&mut Sort>, rows: impl FnOnce(&mut Ui)) {
     let p = pal(ui);
     Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::symmetric(0, 2)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        header_row(ui, cols, labels);
+        header_row_sort(ui, cols, labels, sort);
         rows(ui);
     });
 }

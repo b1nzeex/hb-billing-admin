@@ -37,6 +37,29 @@ pub struct Settings {
     pub taskbar_badge: bool,
     /// "Not now" on the offer to install the app on this PC.
     pub install_offer_dismissed: bool,
+    /// "system" (follow Windows), "dark" or "light".
+    pub theme: String,
+    /// Where the window was (left, top, width, height in points) and whether maximized.
+    pub window: Option<[f32; 4]>,
+    pub maximized: bool,
+    /// How wide the detail panel on the right was dragged.
+    pub detail_width: Option<f32>,
+    /// Where you were: the tab, each list's filter, and the item that was open.
+    pub view: View,
+}
+
+/// Where you were when the app last closed, to open there again.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct View {
+    pub tab: String,
+    pub service_filter: Option<String>,
+    pub invoice_filter: Option<String>,
+    pub ticket_filter: String,
+    pub order_filter: String,
+    pub job_filter: Option<String>,
+    /// "client", "service", "invoice", "ticket", "order" or "job", and its ID.
+    pub open: Option<(String, String)>,
 }
 
 impl Default for Settings {
@@ -57,6 +80,11 @@ impl Default for Settings {
             sound: "urgent".into(),
             taskbar_badge: true,
             install_offer_dismissed: false,
+            theme: "system".into(),
+            window: None,
+            maximized: false,
+            detail_width: None,
+            view: View::default(),
         }
     }
 }

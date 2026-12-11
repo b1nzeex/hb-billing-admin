@@ -93,6 +93,12 @@ impl Api {
         Ok(Self { base: normalize_base(base)?, key: key.to_string(), http: http(20)? })
     }
 
+    /// The panel's host name, for messages ("billing.example.com").
+    pub fn host(&self) -> String {
+        let b = self.base();
+        b.split("://").nth(1).unwrap_or(b).split('/').next().unwrap_or(b).to_string()
+    }
+
     pub fn base(&self) -> &str {
         &self.base
     }
@@ -957,3 +963,107 @@ pub const JOB_STATUSES: [(&str, &str); 8] = [
     ("FAILED", "Couldn't be completed"),
     ("CANCELLED", "Cancelled"),
 ];
+
+// --- Dashboard, activity log, payments (lib/api/routes-desktop.ts) -------------------------
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DashOrders {
+    pub to_review: i64,
+    pub held: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DashTickets {
+    pub awaiting_reply: i64,
+    pub assigned_to_me: i64,
+    pub open: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DashServices {
+    pub pending_cancellations: i64,
+    pub failed_setups: i64,
+    pub renewing_this_week: i64,
+    pub active: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DashInvoices {
+    pub unpaid: i64,
+    pub unpaid_count: i64,
+    pub overdue: i64,
+    pub overdue_count: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct DashIncome {
+    pub today: i64,
+    pub month: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DashRemoteHands {
+    pub to_schedule: i64,
+    pub open: i64,
+}
+
+/// Today's figures. Each part is None when the key can't see it.
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Dashboard {
+    #[serde(default)]
+    pub currency: String,
+    pub orders: Option<DashOrders>,
+    pub tickets: Option<DashTickets>,
+    pub services: Option<DashServices>,
+    pub invoices: Option<DashInvoices>,
+    pub income: Option<DashIncome>,
+    pub remote_hands: Option<DashRemoteHands>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct ActivityUser {
+    pub name: String,
+    pub email: String,
+    #[serde(default)]
+    pub staff: bool,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityEntry {
+    pub action: String,
+    pub details: Option<String>,
+    pub created_at: Option<String>,
+    pub user: Option<ActivityUser>,
+    pub client: Option<ClientRef>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct PaymentInvoice {
+    pub id: String,
+    pub number: Value,
+    pub status: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PaymentRow {
+    pub gateway: String,
+    pub reference: String,
+    pub amount: i64,
+    #[serde(default)]
+    pub fee: i64,
+    pub currency: String,
+    pub description: Option<String>,
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub refund: bool,
+    pub invoice: PaymentInvoice,
+    pub client: ClientRef,
+}

@@ -80,6 +80,18 @@ impl Session {
                         });
                     });
 
+                    theme::section(ui, "Appearance");
+                    let mut look = match settings.theme.as_str() {
+                        "dark" => "dark",
+                        "light" => "light",
+                        _ => "system",
+                    };
+                    if theme::segments(ui, &mut look, &[("system", "As Windows"), ("dark", "Dark"), ("light", "Light")]) {
+                        settings.theme = look.to_string();
+                        super::remember::apply_theme(ui.ctx(), look);
+                        store::save_settings(settings);
+                    }
+
                     theme::section(ui, "This computer");
                     self.install_section(ui, settings);
 

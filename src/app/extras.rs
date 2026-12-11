@@ -50,7 +50,7 @@ pub struct State {
 }
 
 /// Standard base64, for attachments.
-fn base64(data: &[u8]) -> String {
+pub(super) fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for c in data.chunks(3) {
@@ -196,23 +196,11 @@ impl Session {
             self.jobs.run(move || Msg::NoteAdded(api.post(&format!("/tickets/{ticket_id}/notes"), body)));
             return;
         }
-        // Posted as the key's owner: the panel works out who from the key.
-        self.x.sent_reply = true;
+        // Posted as the key's owner: the panel works out who from the key. It waits a few
+        // seconds first, with Undo (undo.rs).
+        self.saving_ticket = false;
         let (message, status, files) = (self.reply.trim().to_string(), self.reply_status, self.x.files.clone());
-        self.jobs.run(move || {
-            let mut attachments = Vec::new();
-            for f in &files {
-                match std::fs::read(f) {
-                    Ok(data) => attachments.push(json!({ "filename": f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), "contentBase64": base64(&data) })),
-                    Err(e) => return Msg::TicketSaved(Err(api::ApiError(format!("Couldn't read {}: {e}", f.display()), 0))),
-                }
-            }
-            let mut body = json!({ "message": message, "status": status });
-            if !attachments.is_empty() {
-                body["attachments"] = json!(attachments);
-            }
-            Msg::TicketSaved(api.post(&format!("/tickets/{ticket_id}/replies"), body))
-        });
+        self.hold_reply(ticket_id, message, status, files);
     }
 
     // --- Answers -----------------------------------------------------------------------------
@@ -377,6 +365,14 @@ impl Session {
                 self.x.typed_at = Some(Instant::now());
             }
             let send_key = edit.has_focus() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+            // Ctrl+V in the reply: a screenshot on the clipboard comes in as an attachment.
+            let pasted = edit.has_focus()
+                && ui.input(|i| {
+                    i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)) || matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command))
+                });
+            if pasted && !self.x.writing_note {
+                self.paste_image(false);
+            }
             if !self.x.writing_note && !self.x.files.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     let mut remove = None;
@@ -406,6 +402,9 @@ impl Session {
                                 }
                             }
                         }
+                    }
+                    if ui.add(egui::Button::new(RichText::new(icon::IMAGE).size(16.0).color(p.muted)).frame(false)).on_hover_text("Paste a screenshot from the clipboard (or Ctrl+V in the reply)").clicked() {
+                        self.paste_image(true);
                     }
                     theme::small(ui, "Then set status to");
                     egui::ComboBox::from_id_salt("reply-status").selected_text(api::status_label(self.reply_status)).show_ui(ui, |ui| {
@@ -603,6 +602,27 @@ impl Entry {
         match self {
             Entry::Reply(r) => r.created_at.as_deref().unwrap_or(""),
             Entry::Note(n) => n.created_at.as_deref().unwrap_or(""),
+        }
+    }
+}
+
+impl Session {
+    /// Attaches the clipboard's image. `asked`: the paste button, so say when there's none.
+    fn paste_image(&mut self, asked: bool) {
+        match super::paste::clipboard_image() {
+            Ok(Some(path)) => {
+                if self.x.files.len() >= MAX_FILES {
+                    self.error = Some(format!("A reply can have up to {MAX_FILES} files."));
+                } else if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > MAX_FILE_BYTES {
+                    self.error = Some("That image is over 10 MB.".into());
+                } else {
+                    self.x.files.push(path);
+                    self.done("Screenshot attached");
+                }
+            }
+            Ok(None) if asked => self.error = Some("There's no image on the clipboard. Copy a screenshot first (Win+Shift+S).".into()),
+            Ok(None) => {}
+            Err(e) => self.error = Some(e),
         }
     }
 }

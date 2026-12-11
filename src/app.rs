@@ -14,12 +14,17 @@ use crate::api::{self, Api, Client, ClientRef, Invoice, Me, Order, Page, Payment
 use crate::art;
 use crate::desktop;
 use crate::store::{self, Settings};
-use crate::theme::{self, Cell, Columns, Lead, Tone, icon, pal};
+use crate::theme::{self, Cell, Columns, Key, Lead, Tone, icon, pal};
 use crate::titlebar;
 use crate::update;
 
 mod bulk;
 mod extras;
+mod keys;
+mod paste;
+mod remember;
+mod undo;
+mod views;
 
 pub use search::{field_id as search_field_id, rect_id as search_rect_id};
 mod jobs;
@@ -96,6 +101,10 @@ enum Msg {
     OpenOrder(R<Order>),
     Bulk(String),
     SetUp(Result<prefs::SetUp, String>),
+    // Dashboard, activity log, payments.
+    Dashboard(R<api::Dashboard>),
+    Activity(u64, R<Page<api::ActivityEntry>>, bool),
+    Payments(u64, R<Page<api::PaymentRow>>, bool),
 }
 
 /// Tickets, the cursor for more, and whether "needs a reply" (two lists merged) was cut short.
@@ -118,24 +127,31 @@ impl Jobs {
     }
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Clone, Copy, Debug)]
 enum Tab {
+    Dashboard,
     Clients,
     Services,
     Invoices,
+    Payments,
     Tickets,
     Orders,
     Jobs,
+    Activity,
 }
 
 impl Tab {
-    const ALL: [(Tab, &'static str, &'static str, &'static str); 6] = [
+    /// In sidebar order (Ctrl+1 … Ctrl+9 follow it). An empty scope: any sign-in.
+    const ALL: [(Tab, &'static str, &'static str, &'static str); 9] = [
+        (Tab::Dashboard, "Dashboard", icon::SQUARES_FOUR, ""),
         (Tab::Clients, "Clients", icon::USERS, "clients:read"),
         (Tab::Services, "Services", icon::HARD_DRIVES, "services:read"),
         (Tab::Invoices, "Invoices", icon::RECEIPT, "invoices:read"),
+        (Tab::Payments, "Payments", icon::CURRENCY_DOLLAR, "invoices:read"),
         (Tab::Tickets, "Tickets", icon::CHAT_CIRCLE_TEXT, "tickets:read"),
         (Tab::Orders, "Orders", icon::SHOPPING_CART, "orders:read"),
         (Tab::Jobs, "Remote hands", icon::WRENCH, "remotehands:read"),
+        (Tab::Activity, "Activity log", icon::LIST_BULLETS, "activity:read"),
     ];
 
     fn name(self) -> &'static str {
@@ -266,6 +282,8 @@ pub struct App {
     tray: Option<desktop::Tray>,
     /// What the taskbar badge and tray tooltip show now (count, badge on).
     shown_waiting: Option<(usize, bool)>,
+    /// Where you are and the window changed since the settings were last saved.
+    unsaved_since: Option<Instant>,
 }
 
 impl App {
@@ -282,6 +300,10 @@ impl App {
         let (tx, rx) = channel();
         let jobs = Jobs { tx, ctx: cc.egui_ctx.clone() };
         let settings = store::load_settings();
+        remember::apply_theme(&cc.egui_ctx, &settings.theme);
+        if let Some(w) = settings.detail_width {
+            remember::set_detail_width(w);
+        }
         let mut app = Self {
             rx,
             jobs,
@@ -297,6 +319,7 @@ impl App {
             login_error: None,
             session: None,
             shown_waiting: None,
+            unsaved_since: None,
         };
         // Sign straight back in with the saved key.
         if !app.settings.panel_url.is_empty() {
@@ -405,6 +428,8 @@ impl App {
                             *w = Some(desktop::Watched { api: api.clone(), tickets: me.can("tickets:read"), orders: me.can("orders:read"), jobs: me.can("remotehands:read") });
                         }
                         let mut session = Session::new(api, me, self.jobs.clone());
+                        // Back where you were last time.
+                        session.restore(&self.settings.view.clone());
                         session.refresh();
                         session.check_for_update();
                         // Staff for assigning, and the departments that count as yours.
@@ -414,7 +439,7 @@ impl App {
                     Err(e) if e.signed_out() => {
                         // The saved key stopped working: forget it and ask again.
                         store::forget_key(&self.settings.panel_url);
-                        self.login_error = Some("Your sign-in has ended (the key expired or was revoked). Sign in again.".into());
+                        self.login_error = Some(signed_out_message(Some(&e.0)));
                     }
                     Err(e) => self.login_error = Some(e.0),
                 }
@@ -542,7 +567,10 @@ impl eframe::App for App {
             Some(session) => match session.ui(ui, &mut self.settings, self.logo.as_ref(), &self.watcher) {
                 Outcome::Stay => {}
                 Outcome::SignOut => self.sign_out(None),
-                Outcome::Ended => self.sign_out(Some("Your sign-in has ended (the key expired or was revoked). Sign in again.".into())),
+                Outcome::Ended => {
+                    let reason = session.ended_reason.clone();
+                    self.sign_out(Some(signed_out_message(reason.as_deref())));
+                }
                 Outcome::Close => close = true,
             },
         }
@@ -556,6 +584,44 @@ impl eframe::App for App {
             }
         }
         titlebar::resize_edges(&ctx, screen);
+        self.remember(&ctx);
+    }
+}
+
+/// Why the app is back at sign-in, from what the panel said.
+fn signed_out_message(reason: Option<&str>) -> String {
+    match reason.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) if r.to_lowercase().contains("expired") => "Your sign-in expired (they last 30 days). Sign in again to carry on.".into(),
+        Some(r) if r.to_lowercase().contains("revoked") || r.to_lowercase().contains("invalid") => {
+            format!("This computer's sign-in was turned off in the panel ({}). Sign in again to carry on.", r.trim_end_matches('.'))
+        }
+        Some(r) => format!("You've been signed out: {}. Sign in again to carry on.", r.trim_end_matches('.')),
+        None => "Your sign-in has ended (it expired or was turned off in the panel). Sign in again.".into(),
+    }
+}
+
+impl App {
+    /// Saves where you are and the window's place, a moment after they change.
+    fn remember(&mut self, ctx: &egui::Context) {
+        let mut changed = remember::track_window(ctx, &mut self.settings);
+        if let Some(s) = &self.session {
+            let view = s.view();
+            if view != self.settings.view {
+                self.settings.view = view;
+                changed = true;
+            }
+        }
+        if changed && self.unsaved_since.is_none() {
+            self.unsaved_since = Some(Instant::now());
+        }
+        match self.unsaved_since {
+            Some(at) if at.elapsed() >= Duration::from_secs(1) => {
+                store::save_settings(&self.settings);
+                self.unsaved_since = None;
+            }
+            Some(_) => ctx.request_repaint_after(Duration::from_millis(1100)),
+            None => {}
+        }
     }
 }
 
@@ -601,8 +667,9 @@ struct Session {
     api: Api,
     me: Me,
     jobs: Jobs,
-    /// The key stopped working (expired, revoked): the app goes back to sign-in.
+    /// The key stopped working (expired, revoked): the app goes back to sign-in, saying why.
     ended: bool,
+    ended_reason: Option<String>,
     prefs_open: bool,
     update: Option<Release>,
     updating: bool,
@@ -635,6 +702,9 @@ struct Session {
     setup_busy: bool,
     install_startup: bool,
     x: extras::State,
+    ky: keys::State,
+    un: undo::State,
+    vw: views::State,
     jb: jobs::State,
     tl: tools::State,
     sr: search::State,
@@ -677,15 +747,13 @@ struct Session {
 
 impl Session {
     fn new(api: Api, me: Me, jobs: Jobs) -> Self {
-        let tab = [Tab::Tickets, Tab::Clients, Tab::Services, Tab::Invoices, Tab::Orders, Tab::Jobs]
-            .into_iter()
-            .find(|t| Tab::ALL.iter().any(|(x, _, _, scope)| x == t && me.can(scope)))
-            .unwrap_or(Tab::Clients);
+        let tab = Tab::Dashboard;
         Self {
             api,
             me,
             jobs,
             ended: false,
+            ended_reason: None,
             prefs_open: false,
             update: None,
             updating: false,
@@ -712,6 +780,9 @@ impl Session {
             setup_busy: false,
             install_startup: true,
             x: Default::default(),
+            ky: Default::default(),
+            un: Default::default(),
+            vw: Default::default(),
             jb: Default::default(),
             tl: Default::default(),
             sr: Default::default(),
@@ -752,6 +823,11 @@ impl Session {
         self.me.can(scope)
     }
 
+    /// Whether this sign-in can open a tab.
+    fn allowed(&self, tab: Tab) -> bool {
+        Tab::ALL.iter().find(|(t, ..)| *t == tab).is_some_and(|(_, _, _, scope)| scope.is_empty() || self.can(scope))
+    }
+
     fn admin_url(&self, path: &str) -> String {
         format!("{}/admin/{path}", self.api.base())
     }
@@ -761,6 +837,9 @@ impl Session {
     fn refresh(&mut self) {
         self.last_refresh = Instant::now();
         match self.tab {
+            Tab::Dashboard => self.load_dashboard(),
+            Tab::Payments => self.load_payments(),
+            Tab::Activity => self.load_activity(),
             Tab::Clients => self.load_clients(),
             Tab::Services => self.load_services(),
             Tab::Invoices => self.load_invoices(),
@@ -969,11 +1048,13 @@ impl Session {
 
     /// An error for the open form if there is one, otherwise for the window.
     fn fail(&mut self, e: api::ApiError) {
+        self.un.armed = None;
         if e.unreachable() {
             self.online = Some(false);
         }
         if e.signed_out() {
             self.ended = true;
+            self.ended_reason = Some(e.0);
             return;
         }
         match &mut self.modal {
@@ -1056,6 +1137,7 @@ impl Session {
             Msg::ClientSaved(r) => match r {
                 Ok(c) => {
                     self.done(format!("{} saved", c.name()));
+                    self.offer_undo();
                     self.client = Some(c);
                     self.load_clients();
                 }
@@ -1101,6 +1183,11 @@ impl Session {
             Msg::InvoiceSaved(r, notice) => match r {
                 Ok(i) => {
                     self.done(format!("{notice}: #{}", text(&i.number)));
+                    if notice == "Line removed from invoice" {
+                        self.offer_undo();
+                    } else {
+                        self.un.armed = None;
+                    }
                     self.invoice = Some(i);
                     if self.tab != Tab::Invoices {
                         self.tab = Tab::Invoices;
@@ -1151,18 +1238,28 @@ impl Session {
                 let replied = std::mem::take(&mut self.x.sent_reply);
                 match r {
                     Ok(t) => {
-                        // Only a sent reply empties the composer; a status or assignee
-                        // change leaves a draft alone.
-                        if replied {
-                            self.reply.clear();
-                            self.x.files.clear();
-                        }
+                        // A reply left the composer when it was held (undo.rs), so the box
+                        // may already hold the next one: leave it alone.
+                        self.un.in_flight = None;
                         self.done(if replied { format!("Reply sent on #{}", text(&t.number)) } else { format!("Ticket #{} saved", text(&t.number)) });
-                        self.ticket = Some(t);
+                        // Only if it's still the open one: you may have moved on while it sent.
+                        if self.ticket.as_ref().is_some_and(|x| x.id == t.id) {
+                            self.ticket = Some(t);
+                        }
                         self.load_tickets();
                         self.load_badges();
                     }
-                    Err(e) => self.fail(e),
+                    Err(e) => {
+                        // A reply that didn't go: back in the box, if the box is free.
+                        if let Some(p) = self.un.in_flight.take().filter(|_| replied) {
+                            if self.ticket.as_ref().is_some_and(|t| t.id == p.ticket_id) && self.reply.trim().is_empty() {
+                                self.reply = p.message;
+                                self.reply_status = p.status;
+                                self.x.files = p.files;
+                            }
+                        }
+                        self.fail(e);
+                    }
                 }
             }
             Msg::Orders(g, r, more) if g == self.orders_gen => {
@@ -1237,7 +1334,7 @@ impl Session {
             Some(search::Shortcut::Escape) => self.escape(),
             Some(search::Shortcut::Refresh) => self.refresh(),
             Some(search::Shortcut::Tab(n)) if self.modal.is_none() => {
-                if let Some((tab, ..)) = Tab::ALL.iter().filter(|(_, _, _, scope)| self.can(scope)).nth(n) {
+                if let Some((tab, ..)) = Tab::ALL.iter().filter(|(t, ..)| self.allowed(*t)).nth(n) {
                     self.leave_ticket();
                     self.switch(*tab);
                 }
@@ -1267,11 +1364,17 @@ impl Session {
         if self.sidebar(ui) {
             outcome = Outcome::SignOut;
         }
+        keys::set_blocked(&ctx, self.modal.is_some() || self.prefs_open || self.sr.open || self.ky.help);
+        self.offline_banner(ui);
         self.update_banner(ui);
         self.install_banner(ui, settings);
+        self.reply_tick();
         self.toast(ui);
 
         match self.tab {
+            Tab::Dashboard => self.dashboard_ui(ui),
+            Tab::Payments => self.payments_ui(ui),
+            Tab::Activity => self.activity_ui(ui),
             Tab::Clients => self.clients_ui(ui),
             Tab::Services => self.services_ui(ui),
             Tab::Invoices => self.invoices_ui(ui),
@@ -1282,6 +1385,7 @@ impl Session {
         self.modal_ui(ui);
         self.prefs_ui(ui, settings, watcher);
         self.search_popup(&ctx);
+        self.help_ui(&ctx);
         outcome
     }
 
@@ -1329,8 +1433,8 @@ impl Session {
             let full = ui.max_rect();
             ui.painter().vline(full.right() + 10.0, full.y_range(), Stroke::new(1.0, p.line_soft));
             ui.spacing_mut().item_spacing.y = 3.0;
-            for (tab, label, glyph, scope) in Tab::ALL {
-                if !self.can(scope) {
+            for (tab, label, glyph, _) in Tab::ALL {
+                if !self.allowed(tab) {
                     continue;
                 }
                 let badge = match tab {
@@ -1388,8 +1492,15 @@ impl Session {
                     ui.label(RichText::new(format!("{glyph}  {msg}")).color(color));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(egui::Button::new(RichText::new(icon::X).color(p.muted)).frame(false)).clicked() {
+                            if self.un.pending.is_some() {
+                                // Closing the notice sends the reply now rather than losing it.
+                                self.send_pending();
+                            }
                             self.error = None;
                             self.notice = None;
+                        }
+                        if !is_error && self.can_undo() && theme::tool(ui, icon::ARROW_COUNTER_CLOCKWISE, "Undo").clicked() {
+                            self.undo();
                         }
                     });
                 });
@@ -1404,11 +1515,12 @@ impl Session {
 
     fn detail(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
         let p = pal(ui);
-        egui::Panel::right(id.to_string()).default_size(DETAIL).size_range(300.0..=520.0).resizable(true).frame(Frame::new().fill(p.side).inner_margin(Margin::same(18))).show(ui, |ui| {
+        let shown = egui::Panel::right(id.to_string()).default_size(remember::detail_width()).size_range(300.0..=520.0).resizable(true).frame(Frame::new().fill(p.side).inner_margin(Margin::same(18))).show(ui, |ui| {
             let r = ui.max_rect();
             ui.painter().vline(r.left() - 18.0, r.y_range(), Stroke::new(1.0, p.line_soft));
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, add);
         });
+        remember::set_detail_width(shown.response.rect.width().round());
     }
 
     fn header(ui: &mut egui::Ui, title: &str, right: impl FnOnce(&mut egui::Ui)) {
@@ -1432,10 +1544,16 @@ impl Session {
                     self.load_clients();
                 }
             });
-            let Some(clients) = self.clients.clone() else {
-                ui.spinner();
-                return;
-            };
+            let Some(mut clients) = self.clients.clone() else { return self.waiting_ui(ui) };
+            theme::sort_rows(&mut clients, self.ky.clients, |c, col| match col {
+                0 => Key::Text(c.name()),
+                1 => Key::Text(c.email.clone()),
+                2 => Key::Text(c.country.clone().unwrap_or_default()),
+                3 => Key::Num(c.credit_balance),
+                _ => Key::Text(c.status.clone()),
+            });
+            let step = keys::step(ui.ctx());
+            let scroll = self.ky.scroll;
             if clients.is_empty() {
                 return theme::empty(ui, icon::USERS, "No clients match that search.");
             }
@@ -1443,7 +1561,7 @@ impl Session {
             let mut picked = None;
             let mut more = false;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                theme::table(ui, &cols, &["Client", "Email", "Country", "Credit", "Status"], |ui| {
+                theme::table(ui, &cols, &["Client", "Email", "Country", "Credit", "Status"], Some(&mut self.ky.clients), |ui| {
                     let n = clients.len();
                     for (i, c) in clients.iter().enumerate() {
                         let selected = self.client.as_ref().is_some_and(|s| s.id == c.id);
@@ -1457,7 +1575,11 @@ impl Session {
                             Cell::Text(money(c.credit_balance, &c.currency)),
                             Cell::Status(c.status.clone()),
                         ];
-                        if theme::row(ui, &cols, cells, selected, i + 1 == n).clicked() {
+                        let row = theme::row(ui, &cols, cells, selected, i + 1 == n);
+                        if selected && scroll {
+                            row.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if row.clicked() {
                             picked = Some(c.clone());
                         }
                     }
@@ -1469,6 +1591,14 @@ impl Session {
             if more {
                 self.loading_more = true;
                 self.load_clients_from(self.clients_next.clone());
+            }
+            self.ky.scroll = false;
+            if let Some(d) = step {
+                let current = clients.iter().position(|c| self.client.as_ref().is_some_and(|s| s.id == c.id));
+                if let Some(i) = keys::moved(clients.len(), current, d) {
+                    picked = Some(clients[i].clone());
+                    self.ky.scroll = true;
+                }
             }
             if let Some(c) = picked {
                 self.select_client(c);
@@ -1616,10 +1746,18 @@ impl Session {
             if self.can("services:write") {
                 self.bulk_bar(ui, false);
             }
-            let Some(services) = self.services.clone() else {
-                ui.spinner();
-                return;
-            };
+            let Some(mut services) = self.services.clone() else { return self.waiting_ui(ui) };
+            let off = usize::from(self.can("services:write"));
+            theme::sort_rows(&mut services, self.ky.services, |s, col| match col.saturating_sub(off) {
+                0 => Key::Text(s.product.name.clone()),
+                1 => Key::Text(s.client.name.clone()),
+                2 => Key::Text(s.ip.clone().unwrap_or_default()),
+                3 => Key::Num(s.recurring_amount),
+                4 => Key::Text(s.next_due_date.clone().unwrap_or_default()),
+                _ => Key::Text(s.status.clone()),
+            });
+            let step = keys::step(ui.ctx());
+            let scroll = self.ky.scroll;
             if services.is_empty() {
                 return theme::empty(ui, icon::HARD_DRIVES, "No services here.");
             }
@@ -1645,6 +1783,9 @@ impl Session {
                             Cell::Status(s.status.clone()),
                         ]);
                         let row = theme::row(ui, &cols, cells, selected, i + 1 == n);
+                        if selected && scroll {
+                            row.scroll_to_me(Some(egui::Align::Center));
+                        }
                         if bulk && theme::row_check(ui, &row, self.bk.services.contains(&s.id)) {
                             if !self.bk.services.remove(&s.id) {
                                 self.bk.services.insert(s.id.clone());
@@ -1655,9 +1796,9 @@ impl Session {
                     }
                 };
                 if bulk {
-                    toggle_all = theme::table_check(ui, &cols, labels, all, rows);
+                    toggle_all = theme::table_check(ui, &cols, labels, all, Some(&mut self.ky.services), rows);
                 } else {
-                    theme::table(ui, &cols, labels, rows);
+                    theme::table(ui, &cols, labels, Some(&mut self.ky.services), rows);
                 }
                 if load_more(ui, &self.services_next, self.loading_more) {
                     more = true;
@@ -1673,6 +1814,14 @@ impl Session {
             if more {
                 self.loading_more = true;
                 self.load_services_from(self.services_next.clone());
+            }
+            self.ky.scroll = false;
+            if let Some(d) = step {
+                let current = services.iter().position(|s| self.service.as_ref().is_some_and(|x| x.id == s.id));
+                if let Some(i) = keys::moved(services.len(), current, d) {
+                    picked = Some(services[i].clone());
+                    self.ky.scroll = true;
+                }
             }
             if picked.is_some() {
                 self.service = picked;
@@ -1778,10 +1927,19 @@ impl Session {
             if self.can("invoices:write") {
                 self.bulk_bar(ui, true);
             }
-            let Some(invoices) = self.invoices.clone() else {
-                ui.spinner();
-                return;
-            };
+            let Some(mut invoices) = self.invoices.clone() else { return self.waiting_ui(ui) };
+            let off = usize::from(self.can("invoices:write"));
+            theme::sort_rows(&mut invoices, self.ky.invoices, |inv, col| match col.saturating_sub(off) {
+                0 => Key::Num(inv.number.as_i64().unwrap_or(0)),
+                1 => Key::Text(inv.client.name.clone()),
+                2 => Key::Text(inv.issue_date.clone().unwrap_or_default()),
+                3 => Key::Text(inv.due_date.clone().unwrap_or_default()),
+                4 => Key::Num(inv.total),
+                5 => Key::Num(inv.balance_due),
+                _ => Key::Text(inv.status.clone()),
+            });
+            let step = keys::step(ui.ctx());
+            let scroll = self.ky.scroll;
             if invoices.is_empty() {
                 return theme::empty(ui, icon::RECEIPT, "No invoices here.");
             }
@@ -1808,6 +1966,9 @@ impl Session {
                             Cell::Status(inv.status.clone()),
                         ]);
                         let row = theme::row(ui, &cols, cells, selected, i + 1 == n);
+                        if selected && scroll {
+                            row.scroll_to_me(Some(egui::Align::Center));
+                        }
                         if bulk && theme::row_check(ui, &row, self.bk.invoices.contains(&inv.id)) {
                             if !self.bk.invoices.remove(&inv.id) {
                                 self.bk.invoices.insert(inv.id.clone());
@@ -1818,9 +1979,9 @@ impl Session {
                     }
                 };
                 if bulk {
-                    toggle_all = theme::table_check(ui, &cols, labels, all, rows);
+                    toggle_all = theme::table_check(ui, &cols, labels, all, Some(&mut self.ky.invoices), rows);
                 } else {
-                    theme::table(ui, &cols, labels, rows);
+                    theme::table(ui, &cols, labels, Some(&mut self.ky.invoices), rows);
                 }
                 if load_more(ui, &self.invoices_next, self.loading_more) {
                     more = true;
@@ -1836,6 +1997,14 @@ impl Session {
             if more {
                 self.loading_more = true;
                 self.load_invoices_from(self.invoices_next.clone());
+            }
+            self.ky.scroll = false;
+            if let Some(d) = step {
+                let current = invoices.iter().position(|i| self.invoice.as_ref().is_some_and(|x| x.id == i.id));
+                if let Some(i) = keys::moved(invoices.len(), current, d) {
+                    picked = Some(invoices[i].clone());
+                    self.ky.scroll = true;
+                }
             }
             if picked.is_some() {
                 self.invoice = picked;
@@ -1921,6 +2090,9 @@ impl Session {
             self.open_modal(ModalKind::AddLine { invoice_id: inv.id.clone(), number: text(&inv.number), description: String::new(), amount: String::new(), taxable: true });
         }
         if let Some(item) = remove {
+            if let Some(it) = inv.items.iter().find(|i| i.id == item) {
+                self.un.armed = Some(undo::Undo::Line { invoice_id: inv.id.clone(), description: it.description.clone(), amount: it.amount, taxable: it.taxable });
+            }
             let (api, id) = (self.api.clone(), inv.id.clone());
             self.jobs.run(move || Msg::InvoiceSaved(api.delete(&format!("/invoices/{id}/items/{item}")), "Line removed from invoice"));
         }
@@ -1978,10 +2150,18 @@ impl Session {
                 self.load_tickets();
             }
             ui.add_space(10.0);
-            let Some(tickets) = self.tickets.clone() else {
-                ui.spinner();
-                return;
-            };
+            let Some(mut tickets) = self.tickets.clone() else { return self.waiting_ui(ui) };
+            theme::sort_rows(&mut tickets, self.ky.tickets, |t, col| match col {
+                0 => Key::Num(t.number.as_i64().unwrap_or(0)),
+                1 => Key::Text(t.subject.clone()),
+                2 => Key::Text(t.department.name.clone()),
+                3 => Key::Text(t.status.clone()),
+                _ => Key::Text(t.last_reply_at.clone().unwrap_or_default()),
+            });
+            let step = keys::step(ui.ctx());
+            let enter = keys::enter(ui.ctx());
+            let scroll = self.ky.scroll;
+            let cursor = self.ky.ticket_cursor.filter(|c| *c < tickets.len());
             if tickets.is_empty() {
                 return theme::empty(ui, icon::CHAT_CIRCLE_TEXT, "Nothing waiting here.");
             }
@@ -1989,7 +2169,7 @@ impl Session {
             let mut picked = None;
             let mut more = false;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                theme::table(ui, &cols, &["Ticket", "Subject", "Department", "Status", "Last reply"], |ui| {
+                theme::table(ui, &cols, &["Ticket", "Subject", "Department", "Status", "Last reply"], Some(&mut self.ky.tickets), |ui| {
                     let n = tickets.len();
                     for (i, t) in tickets.iter().enumerate() {
                         let sub = match &t.service {
@@ -2003,7 +2183,11 @@ impl Session {
                             Cell::Status(t.status.clone()),
                             Cell::Muted(when(&t.last_reply_at)),
                         ];
-                        if theme::row(ui, &cols, cells, false, i + 1 == n).clicked() {
+                        let row = theme::row(ui, &cols, cells, cursor == Some(i), i + 1 == n);
+                        if cursor == Some(i) && scroll {
+                            row.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if row.clicked() {
                             picked = Some(t.id.clone());
                         }
                     }
@@ -2019,6 +2203,14 @@ impl Session {
             if more {
                 self.loading_more = true;
                 self.load_tickets_from(self.tickets_next.clone());
+            }
+            self.ky.scroll = false;
+            if let Some(d) = step {
+                self.ky.ticket_cursor = keys::moved(tickets.len(), cursor, d);
+                self.ky.scroll = true;
+            }
+            if enter && picked.is_none() {
+                picked = cursor.map(|c| tickets[c].id.clone());
             }
             if let Some(id) = picked {
                 self.open_ticket(id);
@@ -2152,10 +2344,16 @@ impl Session {
                 self.load_orders();
             }
             ui.add_space(10.0);
-            let Some(orders) = self.orders.clone() else {
-                ui.spinner();
-                return;
-            };
+            let Some(mut orders) = self.orders.clone() else { return self.waiting_ui(ui) };
+            theme::sort_rows(&mut orders, self.ky.orders, |o, col| match col {
+                0 => Key::Num(o.number.as_i64().unwrap_or(0)),
+                1 => Key::Text(o.client.name.clone()),
+                2 => Key::Num(o.invoice.as_ref().map(|i| i.total).unwrap_or(0)),
+                3 => Key::Text(if o.fraud_hold { "HELD".into() } else { o.status.clone() }),
+                _ => Key::Text(o.created_at.clone().unwrap_or_default()),
+            });
+            let step = keys::step(ui.ctx());
+            let scroll = self.ky.scroll;
             if orders.is_empty() {
                 return theme::empty(ui, icon::SHOPPING_CART, "No orders here.");
             }
@@ -2163,7 +2361,7 @@ impl Session {
             let mut picked = None;
             let mut more = false;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                theme::table(ui, &cols, &["Order", "Client", "Total", "Status", "Placed"], |ui| {
+                theme::table(ui, &cols, &["Order", "Client", "Total", "Status", "Placed"], Some(&mut self.ky.orders), |ui| {
                     let n = orders.len();
                     for (i, o) in orders.iter().enumerate() {
                         let status = if o.fraud_hold { Cell::Pill("Held".into(), Tone::Warning) } else { Cell::Status(o.status.clone()) };
@@ -2174,7 +2372,12 @@ impl Session {
                             status,
                             Cell::Muted(when(&o.created_at)),
                         ];
-                        if theme::row(ui, &cols, cells, self.order.as_ref() == Some(&o.id), i + 1 == n).clicked() {
+                        let selected = self.order.as_ref() == Some(&o.id);
+                        let row = theme::row(ui, &cols, cells, selected, i + 1 == n);
+                        if selected && scroll {
+                            row.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if row.clicked() {
                             picked = Some(o.id.clone());
                         }
                     }
@@ -2186,6 +2389,14 @@ impl Session {
             if more {
                 self.loading_more = true;
                 self.load_orders_from(self.orders_next.clone());
+            }
+            self.ky.scroll = false;
+            if let Some(d) = step {
+                let current = orders.iter().position(|o| self.order.as_ref() == Some(&o.id));
+                if let Some(i) = keys::moved(orders.len(), current, d) {
+                    picked = Some(orders[i].id.clone());
+                    self.ky.scroll = true;
+                }
             }
             if picked.is_some() {
                 self.order = picked;

@@ -25,6 +25,14 @@ fn main() -> eframe::Result {
         // The app draws its own title bar (titlebar.rs).
         .with_decorations(false)
         .with_resizable(true);
+    // Where the window was last time (app.rs remembers it), if that still looks sensible.
+    let saved = store::load_settings();
+    if let Some([x, y, w, h]) = saved.window.filter(|[x, y, w, h]| *w >= 900.0 && *h >= 560.0 && *x > -4000.0 && *y > -100.0 && *x < 16000.0 && *y < 9000.0) {
+        viewport = viewport.with_position([x, y]).with_inner_size([w, h]);
+    }
+    if saved.maximized {
+        viewport = viewport.with_maximized(true);
+    }
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(icon);
     }

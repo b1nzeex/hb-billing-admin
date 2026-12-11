@@ -306,6 +306,14 @@ impl Session {
                 if theme::tool(ui, icon::MAP_PIN, "Address").clicked() {
                     open = Some(ModalKind::Address { client_id: c.id.clone(), name: c.name(), address: c.address.clone().unwrap_or_default(), country: c.country.clone().unwrap_or_default() });
                 }
+                if c.status != "CLOSED" {
+                    if theme::tool(ui, icon::EYE, "View as client").on_hover_text("Opens their client area in your browser, read-only, for an hour").clicked() {
+                        self.view_as(&c.id, false);
+                    }
+                    if theme::tool(ui, icon::SIGN_IN, "Sign in as client").on_hover_text("Their client area in your browser, able to make changes (not payments or security). Asks you to confirm it's you.").clicked() {
+                        self.view_as(&c.id, true);
+                    }
+                }
                 // A new sign-in email needs "confirm it's you", which only the panel can ask.
                 if theme::tool(ui, icon::ENVELOPE_SIMPLE, "Email").on_hover_text("Changed in the panel, which asks you to confirm it's you").clicked() {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(self.admin_url(&format!("clients/{}/profile", c.id))));
@@ -601,6 +609,7 @@ impl Session {
         Some(match kind {
             ModalKind::Credit { client_id, amount, description, .. } => {
                 let Some(cents) = api::parse_cents(amount).filter(|c| *c != 0) else { return Some(Err("Enter an amount like 25.00, or -25.00 to remove credit.".into())) };
+                self.un.armed = Some(super::undo::Undo::Credit { client_id: client_id.clone(), amount: -cents });
                 let (id, body) = (client_id.clone(), json!({ "amount": cents, "description": description.trim() }));
                 self.jobs.run(move || Msg::ClientSaved(api.post(&format!("/clients/{id}/credit"), body)));
                 Ok(true)

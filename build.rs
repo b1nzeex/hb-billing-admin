@@ -1,4 +1,4 @@
-﻿// Gives the exe the Hosting Bot icon and name in Explorer and the taskbar, and renders the
+// Gives the exe the Hosting Bot icon and name in Explorer and the taskbar, and renders the
 // flag and OS logo SVGs in assets/ to RGBA bitmaps the app embeds (egui can't draw SVG).
 use std::{fmt::Write as _, fs, path::Path};
 
