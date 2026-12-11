@@ -652,9 +652,14 @@ pub fn danger_row(ui: &mut Ui, title: &str, about: &str, button: &str) -> bool {
     let p = pal(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.danger.gamma_multiply(0.18)));
-    let b = egui::Button::new(RichText::new(button).size(12.0).color(p.danger)).fill(p.danger.gamma_multiply(0.1)).stroke(Stroke::new(1.0, p.danger.gamma_multiply(0.5))).corner_radius(8);
+    let b = egui::Button::new(RichText::new(button).size(12.0).color(p.danger))
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .fill(p.danger.gamma_multiply(0.1))
+        .stroke(Stroke::new(1.0, p.danger.gamma_multiply(0.5)))
+        .corner_radius(8);
+    // The button's own padding, plus room to breathe, so the label always fits on one line.
     let galley = ui.painter().layout_no_wrap(button.to_string(), FontId::proportional(12.0), p.danger);
-    let bw = galley.size().x + 20.0;
+    let bw = galley.size().x + ui.spacing().button_padding.x * 2.0 + 16.0;
     let brect = egui::Rect::from_min_size(egui::pos2(rect.right() - bw, rect.center().y - 13.0), vec2(bw, 26.0));
     let text = egui::Rect::from_min_max(rect.min, egui::pos2(brect.left() - 10.0, rect.bottom()));
     let painter = ui.painter().with_clip_rect(text);

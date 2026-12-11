@@ -232,7 +232,7 @@ impl Session {
                     self.done("Added to the Start menu");
                 } else {
                     // Carry on from the installed copy; this one steps aside.
-                    match std::process::Command::new(&path).spawn() {
+                    match std::process::Command::new(&path).arg(desktop::TAKEOVER).spawn() {
                         Ok(_) => std::process::exit(0),
                         Err(e) => self.error = Some(format!("Installed, but couldn't start it: {e}. Open it from the Start menu.")),
                     }

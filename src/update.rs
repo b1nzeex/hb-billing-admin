@@ -61,6 +61,6 @@ pub fn install(api: &Api, release: &Release) -> Result<(), String> {
         let _ = std::fs::remove_file(&new);
         return Err(format!("Couldn't put the new version in place: {e}"));
     }
-    std::process::Command::new(&exe).spawn().map_err(|e| format!("Installed, but couldn't start it: {e}. Open the app again."))?;
+    std::process::Command::new(&exe).arg(crate::desktop::TAKEOVER).spawn().map_err(|e| format!("Installed, but couldn't start it: {e}. Open the app again."))?;
     Ok(())
 }

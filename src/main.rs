@@ -14,6 +14,10 @@ mod update;
 fn main() -> eframe::Result {
     // The copy an update replaced, now that it's no longer running.
     update::clean_up();
+    // Already running: that copy shows its window, and this one stops here.
+    if !desktop::claim_single_instance() {
+        return Ok(());
+    }
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Hosting Bot Admin")
         .with_inner_size([1240.0, 780.0])

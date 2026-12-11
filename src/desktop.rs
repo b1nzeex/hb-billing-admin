@@ -55,6 +55,70 @@ pub fn show_window() {}
 #[cfg(not(windows))]
 pub fn hide_window() {}
 
+/// Launching the app again while it's running (from the Start menu, a shortcut, or the exe)
+/// opens the running copy instead of starting a second one. Debug builds use their own name,
+/// so a build being tested runs beside the installed app.
+#[cfg(windows)]
+mod one_copy {
+    #[cfg(debug_assertions)]
+    pub const NAME: &str = "HostingBotAdmin.Dev";
+    #[cfg(not(debug_assertions))]
+    pub const NAME: &str = "HostingBotAdmin";
+}
+
+/// Passed to the copy an update or an install starts, which waits for this one to quit
+/// rather than handing over to it.
+pub const TAKEOVER: &str = "--takeover";
+
+/// True when this is the copy to run. False when another copy is already running: it has
+/// been asked to show its window, and this one should quit.
+#[cfg(windows)]
+pub fn claim_single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForSingleObject};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (mutex_name, event_name) = (wide(&format!("Local\\{}.Running", one_copy::NAME)), wide(&format!("Local\\{}.Show", one_copy::NAME)));
+    unsafe {
+        // Owned by this thread (the app's) until the process ends, when Windows releases it.
+        let mutex = CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr());
+        if mutex.is_null() {
+            return true;
+        }
+        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        // An auto-reset event: "show your window", from a later launch.
+        let event = CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr());
+        if exists {
+            if std::env::args().any(|a| a == TAKEOVER) {
+                // The copy being replaced quits on its own; take over once it has.
+                let _ = WaitForSingleObject(mutex, 20_000);
+            } else {
+                if !event.is_null() {
+                    SetEvent(event);
+                }
+                return false;
+            }
+        }
+        if !event.is_null() {
+            let event = event as isize;
+            std::thread::spawn(move || loop {
+                if WaitForSingleObject(event as _, INFINITE) != 0 {
+                    return;
+                }
+                show_window();
+                if let Some(ctx) = WAKE.get() {
+                    ctx.request_repaint();
+                }
+            });
+        }
+        true
+    }
+}
+
+#[cfg(not(windows))]
+pub fn claim_single_instance() -> bool {
+    true
+}
+
 /// The tray icon, kept alive for as long as the app runs.
 pub struct Tray {
     icon: TrayIcon,
